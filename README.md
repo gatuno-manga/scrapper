@@ -1,73 +1,202 @@
-# Gatuno Scraper Go Microservice
+<p align="center"><img alt="Gatuno Scraper logo" src=".github/assets/logo.svg" width="96" /></p>
 
-A stateless web scraping microservice built with Go, Kafka, Playwright, and S3.
+<h1 align="center">Gatuno Scraper</h1>
 
-## Architecture
-- **Stateless**: No database connection. Configuration is received via Kafka events.
-- **Messaging**: Uses Kafka for job requests and completion events.
-- **Scraping**: Uses Playwright for browser automation and Cloudflare bypass.
-- **Storage**: Uploads raw images to S3 (MinIO compatible).
+<p align="center">Scraping de mangás em Go com Playwright, Kafka e S3</p>
 
-## Environment Variables
-- `KAFKA_BROKERS`: Comma-separated list of brokers (default: `localhost:9092`).
-- `KAFKA_GROUP_ID`: Consumer group ID (default: `scraper-microservice`).
-- `S3_ENDPOINT`: S3 endpoint (default: `localhost:9000`).
-- `S3_ACCESS_KEY`: S3 access key.
-- `S3_SECRET_KEY`: S3 secret key.
-- `S3_REGION`: S3 region (default: `us-east-1`).
-- `S3_USE_SSL`: Set to `true` to use SSL.
+<p align="center"><b>Português (BR)</b> · <a href="README.en.md">English</a></p>
 
-## How to Run
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/stars/gatuno-manga/scrapper.svg?variant=secondary&size=sm&mode=dark" /><img alt="GitHub Stars" src="https://shieldcn.dev/github/stars/gatuno-manga/scrapper.svg?variant=secondary&size=sm&mode=light" /></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/forks/gatuno-manga/scrapper.svg?variant=secondary&size=sm&mode=dark" /><img alt="GitHub Forks" src="https://shieldcn.dev/github/forks/gatuno-manga/scrapper.svg?variant=secondary&size=sm&mode=light" /></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/watchers/gatuno-manga/scrapper.svg?variant=secondary&size=sm&mode=dark" /><img alt="Watchers" src="https://shieldcn.dev/github/watchers/gatuno-manga/scrapper.svg?variant=secondary&size=sm&mode=light" /></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/contributors/gatuno-manga/scrapper.svg?theme=emerald&size=sm&mode=dark" /><img alt="Contributors" src="https://shieldcn.dev/github/contributors/gatuno-manga/scrapper.svg?theme=emerald&size=sm&mode=light" /></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/license/gatuno-manga/scrapper.svg?variant=ghost&size=sm&mode=dark" /><img alt="License" src="https://shieldcn.dev/github/license/gatuno-manga/scrapper.svg?variant=ghost&size=sm&mode=light" /></picture>
+</p>
 
-### Microservice
-```bash
-go run ./cmd/scraper
+<p align="center">
+  <img alt="Go" src="https://shieldcn.dev/badge/Language-Go-00ADD8.svg?logo=go&variant=branded&size=sm" />
+  <img alt="Prometheus" src="https://shieldcn.dev/badge/Metrics-Prometheus-E6522C.svg?logo=prometheus&variant=branded&size=sm" />
+  <img alt="Apache Kafka" src="https://shieldcn.dev/badge/Messaging-Apache_Kafka-231F20.svg?logo=apachekafka&variant=branded&size=sm" />
+  <img alt="Redis" src="https://shieldcn.dev/badge/Cache-Redis-FF4438.svg?logo=redis&variant=branded&size=sm" />
+  <img alt="MinIO" src="https://shieldcn.dev/badge/Storage-MinIO-C72E49.svg?logo=minio&variant=branded&size=sm" />
+  <img alt="Docker" src="https://shieldcn.dev/badge/Tool-Docker-2496ED.svg?logo=docker&variant=branded&size=sm" />
+</p>
+
+# 📖 Sobre
+
+O Gatuno Scraper é o serviço do Gatuno que coleta as obras nos sites de origem. Ele consome pedidos pelo Kafka, abre as páginas num Chromium controlado pelo Playwright (local ou num [Browserless](https://github.com/browserless/browserless) via CDP), extrai capítulos, capas e informações das obras, envia as imagens brutas para um storage compatível com S3 e publica um evento de conclusão. O serviço não tem banco de dados: a configuração de cada site vem embutida no pedido ou é lida do Redis, na chave `website:config:<id>`.
+
+- **Pedidos:** capítulo, obra nova, atualização de obra, capas, imagens avulsas e script de teste, cada um com o seu tópico e o seu consumer group.
+- **Navegação:** scripts antes e depois do carregamento, cookies, `localStorage` e `sessionStorage` injetados, filtros de URL e interceptação de rede para reaproveitar as imagens que o navegador já baixou, com cache limitado por `CACHE_MAX_SIZE_MB`.
+- **Concorrência:** rate limit e semáforo distribuídos no Redis, com no máximo dois navegadores por domínio, e pool de contextos do navegador limitado por `BROWSER_POOL_SIZE`.
+- **Imagens:** cada imagem vai para o bucket indicado no pedido, com um ID UUIDv7, e gera um pedido em `image.processing.requested` para o [Gatuno File Processor](https://github.com/gatuno-manga/file-processor) gravar a versão processada no bucket `PROCESSED_IMAGES_BUCKET`.
+- **Operação:** mensagens inválidas vão para a dead-letter queue com o payload redigido, o encerramento espera os jobs em andamento, os logs são estruturados e um servidor de operação expõe health checks, métricas Prometheus e pprof opcional.
+
+# 💻 Como iniciar
+
+### Requisitos
+
+- [Docker](https://docs.docker.com/get-started/get-docker/) com Docker Compose (opção Docker)
+- [Go](https://go.dev/dl/) 1.26.3 ou superior (execução local)
+- Um broker [Apache Kafka](https://kafka.apache.org/downloads), um [Redis](https://redis.io/downloads/) e um storage compatível com S3, como o [MinIO](https://min.io/download), acessíveis pelo serviço
+
+### Instalação
+
+1. Clone o repositório:
+
+   ```sh
+   git clone https://github.com/gatuno-manga/scrapper.git
+   ```
+
+2. Entre no diretório do projeto:
+
+   ```sh
+   cd scrapper
+   ```
+
+#### Opção 1: Docker
+
+3. Crie o `.env` a partir do exemplo:
+
+   ```sh
+   cp .env.example .env
+   ```
+
+   Dentro do container, `localhost` é o próprio container: troque `KAFKA_BROKERS`, `REDIS_HOST` e `STORAGE_ENDPOINT` por endereços alcançáveis na rede `gatuno_gatuno-net`. No modo de desenvolvimento, troque também `BROWSER_URL` por `ws://browserless:3000`. O Compose de produção já sobrescreve `BROWSER_URL` e `FLARESOLVERR_URL`.
+
+4. Suba os containers. O Compose de desenvolvimento usa a rede externa `gatuno_gatuno-net`. Se ela ainda não existir, crie com `docker network create gatuno_gatuno-net`.
+
+   ```sh
+   docker compose -f docker-compose.prod.yml up -d --build   # imagem de produção
+   docker compose -f docker-compose.dev.yml up --build --watch   # desenvolvimento com hot reload (Air)
+   ```
+
+   O servidor de operação fica em `localhost:6060`. Em produção, a porta só é publicada no loopback do host.
+
+#### Opção 2: Execução local
+
+3. Crie o `.env` a partir do exemplo. O serviço carrega o `.env` do diretório atual, e as variáveis ausentes usam os padrões da tabela abaixo.
+
+   ```sh
+   cp .env.example .env
+   ```
+
+4. Escolha o navegador. Com `BROWSER_URL` preenchido, o serviço se conecta a um Browserless; o do Compose de desenvolvimento atende em `ws://localhost:3002`:
+
+   ```sh
+   docker compose -f docker-compose.dev.yml up -d browserless
+   ```
+
+   Com `BROWSER_URL` vazio, o serviço abre um Chromium local, que precisa ser instalado antes:
+
+   ```sh
+   go run github.com/mxschmitt/playwright-go/cmd/playwright install --with-deps
+   ```
+
+5. Baixe as dependências e inicie o serviço:
+
+   ```sh
+   go mod download
+   go run ./cmd/scraper
+   ```
+
+# 🧪 CLI de teste
+
+A CLI roda o scraper direto, sem Kafka, Redis nem S3, e imprime o resultado no terminal. Ela também lê o `.env`, então usa o Browserless de `BROWSER_URL` ou, sem ele, o Chromium local.
+
+```sh
+# Capítulo: título e imagens a partir de seletores CSS
+go run ./cmd/cli -mode chapter -url "https://example.com/manga/c1" -title-sel "h1" -images-sel ".content img" -bypass
+
+# Obra: executa o script de extração na página da obra
+go run ./cmd/cli -mode book -url "https://example.com/manga/m1" -script "(() => ({ title: document.title, chapters: [] }))()"
+
+# Script avulso
+go run ./cmd/cli -mode test -url "https://example.com" -script "document.title"
+
+# Capítulo a partir de um pedido em JSON, no mesmo formato do tópico de capítulos
+go run ./cmd/cli -mode json -file request.json
 ```
 
-### CLI Test Tool
-The CLI allows testing the scraper locally without Kafka/S3.
+`-bypass` ativa a espera do desafio do Cloudflare.
 
-```bash
-# Test a chapter scrape
-./bin/cli -mode chapter -url "https://site.com/manga/c1" -title-sel "h1" -images-sel ".content img" -bypass
+# 🩺 Health, métricas e profiling
 
-# Test a book info scrape
-./bin/cli -mode book -url "https://site.com/manga/m1" -script "(() => ({ title: document.title, chapters: [] }))()"
+O serviço sempre sobe um servidor HTTP de operação ao lado dos consumers do Kafka, em `OPS_ADDR` (`:6060` por padrão):
 
-# Test a generic script
-./bin/cli -mode test -url "https://google.com" -script "document.title"
-```
+| Rota | Função |
+| :--- | :--- |
+| `GET /healthz` | Liveness: o processo está de pé, sem checar dependências. |
+| `GET /readyz` | Readiness: checa Redis, navegador e Kafka e responde `503` se algum estiver inacessível. |
+| `GET /metrics` | Métricas Prometheus, com o prefixo `scraper_`. |
+| `/debug/pprof/*` | pprof, só com `PPROF_ENABLED=true`. |
 
-## Ops Server: Health, Metrics & Profiling
-The microservice always runs an ops HTTP server (default `:6060`, override with
-`OPS_ADDR`) alongside the Kafka consumers:
+O pprof não tem autenticação: nunca exponha essa porta publicamente.
 
-- **Liveness**: `GET /healthz` — process is up, no dependency checks.
-- **Readiness**: `GET /readyz` — checks Redis, the browser connection and Kafka;
-  returns `503` if any dependency is unreachable.
-- **Metrics**: `GET /metrics` — Prometheus exposition format.
-- **Profiling**: `/debug/pprof/*` — disabled by default, no rebuild required to
-  enable it.
-
-### Profiling
-Set `PPROF_ENABLED=true` (an env var, not a build tag) to expose pprof on the
-same ops server. Never expose this port publicly — it has no authentication.
-
-```bash
-# Enable pprof at runtime
+```sh
 PPROF_ENABLED=true go run ./cmd/scraper
-
-# View Memory Usage Graph
 go tool pprof -http=:8080 http://localhost:6060/debug/pprof/heap
 ```
 
-## Kafka Topics
-- **Input**:
-  - `scraping.chapter.requested`
-  - `scraping.new-book.requested`
-  - `scraping.test`
-- **Output**:
-  - `scraping.chapter.completed`
-  - `scraping.chapter.failed`
-  - `scraping.new-book.completed`
-  - `image.processing.requested` (to Image Processor service)
+# ⚙️ Variáveis de Ambiente
+
+| Variável | Descrição | Padrão |
+| :--- | :--- | :--- |
+| `COMPOSE_FILE` | Arquivo usado pelo `docker compose` quando o comando não recebe `-f`. O `.env.example` aponta para o de desenvolvimento. | - |
+| `KAFKA_BROKERS` | Brokers Kafka separados por vírgula. | `localhost:9092` |
+| `KAFKA_GROUP_ID` | Prefixo dos consumer groups. Cada tópico de entrada usa `<prefixo>-chapter`, `<prefixo>-newbook` e assim por diante. | `scraper-microservice` |
+| `KAFKA_WRITE_TIMEOUT` | Timeout de escrita no Kafka, em segundos. | `10` |
+| `KAFKA_READ_TIMEOUT` | Timeout de leitura no Kafka, em segundos. | `10` |
+| `KAFKA_REQUIRED_ACKS` | Confirmações exigidas na publicação: `-1` (todas as réplicas), `0` ou `1` (só o líder). | `1` |
+| `KAFKA_ALLOW_AUTO_TOPIC_CREATION` | Com `true`, o producer cria tópicos que não existem. Use só em desenvolvimento. | `false` |
+| `STORAGE_ENDPOINT` | Endpoint do storage compatível com S3 (RustFS, MinIO, AWS). O prefixo `http://` ou `https://` é removido. | `localhost:9000` |
+| `STORAGE_ACCESS_KEY` | Chave de acesso do S3. | `rustfsadmin` |
+| `STORAGE_SECRET_KEY` | Chave secreta do S3. | `rustfsadmin` |
+| `STORAGE_REGION` | Região do S3. | `us-east-1` |
+| `STORAGE_SSL` | Usa HTTPS para falar com o storage. | `false` |
+| `PROCESSED_IMAGES_BUCKET` | Bucket de destino informado ao File Processor para as imagens processadas. | `books` |
+| `REDIS_HOST` | Host do Redis, usado no rate limit, no semáforo por domínio e na configuração dos sites. | `localhost` |
+| `REDIS_PORT` | Porta do Redis. | `6379` |
+| `REDIS_PASSWORD` | Senha do Redis. | - |
+| `BROWSER_URL` | WebSocket do Browserless. Vazio, o serviço abre um Chromium local. | - |
+| `BROWSER_POOL_SIZE` | Contextos de navegador simultâneos. Mínimo `1`. | `2` |
+| `CACHE_MAX_SIZE_MB` | Limite do cache de imagens interceptadas, em MB. Mínimo `1`. | `100` |
+| `FLARESOLVERR_URL` | Endereço do FlareSolverr. A configuração lê o valor, mas o código atual ainda não o usa. | `http://localhost:8191` |
+| `PLAYWRIGHT_DRIVER_PATH` | Diretório de um driver do Playwright já baixado, para não baixar de novo. A imagem de produção define esse valor. | - |
+| `LOG_LEVEL` | Nível de log: `debug`, `info`, `warn` ou `error`. | `info` |
+| `LOG_FORMAT` | Formato do log: `json` ou `text`. | `json` |
+| `OPS_ADDR` | Endereço do servidor de operação. | `:6060` |
+| `PPROF_ENABLED` | Com `true`, expõe o pprof no servidor de operação. | `false` |
+| `SHUTDOWN_GRACE_PERIOD` | Tempo máximo de espera pelos jobs em andamento no encerramento, como `30s`. Mínimo `1s`. | `30s` |
+
+### Tópicos Kafka
+
+| Variável | Direção | Padrão |
+| :--- | :--- | :--- |
+| `TOPIC_CHAPTER_REQUESTED` | Entrada | `scraping.chapter.requested` |
+| `TOPIC_NEW_BOOK_REQUESTED` | Entrada | `scraping.new-book.requested` |
+| `TOPIC_UPDATE_BOOK_REQUESTED` | Entrada | `scraping.update-book.requested` |
+| `TOPIC_COVERS_REQUESTED` | Entrada | `scraping.covers.requested` |
+| `TOPIC_IMAGES_REQUESTED` | Entrada | `scraping.images.requested` |
+| `TOPIC_TEST_REQUESTED` | Entrada | `scraping.test` |
+| `TOPIC_CHAPTER_PAGES_EXTRACTED` | Saída | `scraping.chapter.pages_extracted` |
+| `TOPIC_CHAPTER_COMPLETED` | Saída | `scraping.chapter.completed` |
+| `TOPIC_CHAPTER_FAILED` | Saída | `scraping.chapter.failed` |
+| `TOPIC_BOOK_COMPLETED` | Saída | `scraping.new-book.completed` |
+| `TOPIC_UPDATE_BOOK_COMPLETED` | Saída | `scraping.update-book.completed` |
+| `TOPIC_BOOK_FAILED` | Saída | `scraping.book.failed` |
+| `TOPIC_COVERS_COMPLETED` | Saída | `scraping.covers.completed` |
+| `TOPIC_IMAGES_COMPLETED` | Saída | `scraping.images.completed` |
+| `TOPIC_IMAGE_PROCESSING` | Saída | `image.processing.requested` |
+| `TOPIC_DLQ` | Saída | `scraping.dlq` |
+
+# 🤝 Contribuidores
+
+<a href="https://github.com/gatuno-manga/scrapper/graphs/contributors">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/contributors/gatuno-manga/scrapper.svg?title=false&preset=transparent&border=false&mode=dark" /><img alt="Contribuidores" src="https://shieldcn.dev/contributors/gatuno-manga/scrapper.svg?title=false&preset=transparent&border=false&mode=light" /></picture>
+</a>
+
+# 📄 Licença
+
+Distribuído sob a licença [MIT](LICENSE).
