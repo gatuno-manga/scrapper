@@ -63,7 +63,7 @@ Gatuno Scraper is the Gatuno service that collects titles from their source webs
    cp .env.example .env
    ```
 
-   Inside the container, `localhost` is the container itself: replace `KAFKA_BROKERS`, `REDIS_HOST` and `STORAGE_ENDPOINT` with addresses reachable on the `gatuno_gatuno-net` network. In development mode, also replace `BROWSER_URL` with `ws://browserless:3000`. The production Compose file already overrides `BROWSER_URL` and `FLARESOLVERR_URL`.
+   Inside the container, `localhost` is the container itself: replace `KAFKA_BROKERS`, `REDIS_HOST` and `STORAGE_ENDPOINT` with addresses reachable on the `gatuno_gatuno-net` network. Both Compose files already override `BROWSER_URL` and `FLARESOLVERR_URL`.
 
 4. Start the containers. The development Compose file uses the external `gatuno_gatuno-net` network. If it does not exist yet, create it with `docker network create gatuno_gatuno-net`.
 
