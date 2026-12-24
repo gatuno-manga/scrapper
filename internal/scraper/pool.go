@@ -158,10 +158,6 @@ func defaultContextOptions() playwright.BrowserNewContextOptions {
 	}
 }
 
-func (p *BrowserPool) Acquire(ctx context.Context) (playwright.BrowserContext, error) {
-	return p.NewContextWithOpts(ctx, defaultContextOptions())
-}
-
 func (p *BrowserPool) NewContextWithOpts(ctx context.Context, opts playwright.BrowserNewContextOptions) (playwright.BrowserContext, error) {
 	// Inject required stealth/bypass options if not provided
 	if opts.BypassCSP == nil {
@@ -201,7 +197,7 @@ func (p *BrowserPool) Release(bCtx playwright.BrowserContext) {
 	case <-p.sem:
 		metrics.BrowserPoolInUse.Dec()
 	default:
-		// Should not happen if Acquire/Release are balanced
+		// Should not happen if NewContextWithOpts/Release are balanced
 	}
 }
 
