@@ -102,7 +102,10 @@ func (p *BrowserPool) ensureBrowser(ctx context.Context) error {
 		if strings.Contains(finalURL, "?") {
 			connector = "&"
 		}
-		finalURL += fmt.Sprintf("%slaunch=%s", connector, url.QueryEscape(string(launchArgs)))
+		// Browserless closes a session when its time is up, whatever is running
+		// in it, and every job shares this one. 0 means no limit. A timeout
+		// already in the URL comes first and wins.
+		finalURL += fmt.Sprintf("%slaunch=%s&timeout=0", connector, url.QueryEscape(string(launchArgs)))
 
 		p.browser, err = p.pw.Chromium.ConnectOverCDP(finalURL)
 		if err != nil {

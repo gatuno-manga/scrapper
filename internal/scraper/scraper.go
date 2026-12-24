@@ -25,6 +25,8 @@ type Scraper struct {
 	limiter      ratelimit.RateLimiter
 	semaphore    ratelimit.Semaphore
 	flareSolverr *flaresolverr.Client
+
+	pageWorkLimit time.Duration
 }
 
 func NewScraper(pool *BrowserPool, cacheMaxSize int64, limiter ratelimit.RateLimiter, semaphore ratelimit.Semaphore, flareSolverr *flaresolverr.Client) *Scraper {
@@ -34,7 +36,19 @@ func NewScraper(pool *BrowserPool, cacheMaxSize int64, limiter ratelimit.RateLim
 		limiter:      limiter,
 		semaphore:    semaphore,
 		flareSolverr: flareSolverr,
+
+		pageWorkLimit: 5 * time.Minute,
 	}
+}
+
+// limitPageWork closes the context if the returned timer is not stopped in time.
+// Evaluate has no timeout, so a script that never yields, or that waits for
+// something that never comes, would otherwise block the job forever.
+func (s *Scraper) limitPageWork(ctx context.Context, bCtx playwright.BrowserContext, targetURL string) *time.Timer {
+	return time.AfterFunc(s.pageWorkLimit, func() {
+		obs.From(ctx).Error("page took too long, closing it", "target_url", targetURL, "limit", s.pageWorkLimit)
+		bCtx.Close()
+	})
 }
 
 func extractDomain(targetUrl string) string {
@@ -107,9 +121,12 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 		return "", nil, nil, func() {}, err
 	}
 
+	pageWork := s.limitPageWork(ctx, bCtx, req.TargetURL)
+
 	// Wrap cleanup to close page as well
 	origCleanup := cleanup
 	cleanup = func() {
+		pageWork.Stop()
 		page.Close()
 		origCleanup()
 	}
@@ -186,14 +203,14 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 	if config.UseScreenshotMode {
 		// The chapter handler indexes the URLs by ImageResult.Index, so there
 		// is one per element even though none of them has a URL.
-		return scrapedTitle, make([]string, count), captureElements(ctx, imageLocators, count), cleanup, nil
+		// A chapter has any number of elements, so the limit is for each of them.
+		restartLimit := func() { pageWork.Reset(s.pageWorkLimit) }
+		return scrapedTitle, make([]string, count), captureElements(ctx, imageLocators, count, restartLimit), cleanup, nil
 	}
 
 	extractStart := time.Now()
-	imageUrls := make([]string, 0, count)
-	for i := 0; i < count; i++ {
-		img := imageLocators.Nth(i)
-		srcI, _ := img.Evaluate(`node => {
+	// In one call, so that the page cannot change or freeze halfway.
+	srcs, err := imageLocators.EvaluateAll(`nodes => nodes.map(node => {
 			const attrs = ['data-src', 'data-lazy-src', 'data-aload', 'data-original'];
 			let targetUrl = '';
 			for (let attr of attrs) {
@@ -218,8 +235,14 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 				}
 			}
 			return '';
-		}`, nil)
-		
+		})`)
+	if err != nil {
+		cleanup()
+		return "", nil, nil, func() {}, err
+	}
+	srcList, _ := srcs.([]interface{})
+	imageUrls := make([]string, 0, len(srcList))
+	for _, srcI := range srcList {
 		src, _ := srcI.(string)
 		if src != "" {
 			imageUrls = append(imageUrls, src)
@@ -230,6 +253,8 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 		timings.ExtractMs = time.Since(extractStart).Milliseconds()
 	}
 
+	// The downloads need the context, but nothing from the page.
+	pageWork.Stop()
 	results := s.ScrapeBatchImages(ctx, page, config, imageUrls, interceptedImages)
 	return scrapedTitle, imageUrls, results, cleanup, nil
 }
@@ -439,6 +464,7 @@ func (s *Scraper) scrapeBookPage(ctx context.Context, in bookScrapeInput) (model
 		return models.ScrapingBookCompleted{}, err
 	}
 	defer page.Close()
+	defer s.limitPageWork(ctx, bCtx, in.TargetURL).Stop()
 
 	if err := s.preparePage(ctx, page, bCtx, config, in.TargetURL, nil, nil); err != nil {
 		return models.ScrapingBookCompleted{}, err
@@ -568,7 +594,10 @@ func (s *Scraper) ScrapeCovers(ctx context.Context, req models.ScrapingCoversReq
 	}
 
 	interceptedImages := &sync.Map{}
-	if err := s.preparePage(ctx, page, bCtx, config, req.TargetURL, interceptedImages, nil); err != nil {
+	pageWork := s.limitPageWork(ctx, bCtx, req.TargetURL)
+	err = s.preparePage(ctx, page, bCtx, config, req.TargetURL, interceptedImages, nil)
+	pageWork.Stop()
+	if err != nil {
 		page.Close()
 		s.pool.Release(bCtx)
 		releaseSem()
@@ -624,7 +653,10 @@ func (s *Scraper) ScrapeImages(ctx context.Context, req models.ScrapingImagesReq
 	}
 
 	interceptedImages := &sync.Map{}
-	if err := s.preparePage(ctx, page, bCtx, config, targetURL, interceptedImages, nil); err != nil {
+	pageWork := s.limitPageWork(ctx, bCtx, targetURL)
+	err = s.preparePage(ctx, page, bCtx, config, targetURL, interceptedImages, nil)
+	pageWork.Stop()
+	if err != nil {
 		page.Close()
 		s.pool.Release(bCtx)
 		releaseSem()
@@ -660,6 +692,7 @@ func (s *Scraper) ExecuteTestScript(ctx context.Context, req models.ScrapingTest
 		return nil, err
 	}
 	defer page.Close()
+	defer s.limitPageWork(ctx, bCtx, req.TargetURL).Stop()
 
 	if err := s.preparePage(ctx, page, bCtx, config, req.TargetURL, nil, nil); err != nil {
 		return nil, err

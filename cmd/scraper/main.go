@@ -345,7 +345,7 @@ func handleChapterRequests(ctx context.Context, consumer *kafka.Consumer, produc
 
 				obs.From(jobCtx).Debug("attempting upload", "image_index", r.Index, "bucket", req.UploadTarget.Bucket, "object", rawName, "bytes", len(r.Data))
 				uploadStart := time.Now()
-				_, uploadErr := s3.Upload(jobCtx, req.UploadTarget.Bucket, rawName, r.Data, "image/jpeg")
+				_, uploadErr := s3.Upload(jobCtx, req.UploadTarget.Bucket, rawName, r.Data)
 				uploadMs += time.Since(uploadStart).Milliseconds()
 				if uploadErr != nil {
 					imagesFailed++
@@ -639,7 +639,7 @@ func handleCoversRequests(ctx context.Context, consumer *kafka.Consumer, produce
 				}
 				rawName, targetName := generateS3Keys(req.UploadTarget.PathPrefix, imgID)
 
-				if _, err := s3.Upload(jobCtx, req.UploadTarget.Bucket, rawName, r.Data, "image/jpeg"); err != nil {
+				if _, err := s3.Upload(jobCtx, req.UploadTarget.Bucket, rawName, r.Data); err != nil {
 					metrics.ImagesTotal.WithLabelValues("upload_failed").Inc()
 					obs.From(jobCtx).Error("cover upload failed", "image_index", r.Index, "error", err)
 					r.Data = nil
@@ -745,7 +745,7 @@ func handleImagesRequests(ctx context.Context, consumer *kafka.Consumer, produce
 				}
 				rawName, targetName := generateS3Keys(req.UploadTarget.PathPrefix, imgID)
 
-				if _, err := s3.Upload(jobCtx, req.UploadTarget.Bucket, rawName, r.Data, "image/jpeg"); err != nil {
+				if _, err := s3.Upload(jobCtx, req.UploadTarget.Bucket, rawName, r.Data); err != nil {
 					metrics.ImagesTotal.WithLabelValues("upload_failed").Inc()
 					obs.From(jobCtx).Error("image upload failed", "image_index", r.Index, "error", err)
 					r.Data = nil

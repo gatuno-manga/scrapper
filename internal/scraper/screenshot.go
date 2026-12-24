@@ -13,7 +13,7 @@ import (
 const (
 	// screenshotTimeout bounds each element. Playwright's 30s default is too
 	// long to spend on a hidden one, since chapters are processed one by one.
-	// It cannot stop a page whose own script never yields.
+	// A page whose own script never yields is left to limitPageWork.
 	screenshotTimeout = 10 * time.Second
 	// screenshotSettle lets a page that draws on scroll paint the element.
 	screenshotSettle = time.Second
@@ -117,7 +117,7 @@ func applyViewport(page playwright.Page) error {
 
 // captureElements screenshots the first count elements of locators, one at a
 // time because they share the page.
-func captureElements(ctx context.Context, locators playwright.Locator, count int) <-chan ImageResult {
+func captureElements(ctx context.Context, locators playwright.Locator, count int, beforeEach func()) <-chan ImageResult {
 	results := make(chan ImageResult, count)
 
 	go func() {
@@ -127,6 +127,7 @@ func captureElements(ctx context.Context, locators playwright.Locator, count int
 				results <- ImageResult{Index: i, Error: err}
 				continue
 			}
+			beforeEach()
 			data, err := captureElement(locators.Nth(i))
 			results <- ImageResult{Index: i, Data: data, Error: err}
 		}

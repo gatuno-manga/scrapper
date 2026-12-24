@@ -2,6 +2,10 @@ package scraper
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -106,4 +110,24 @@ func TestBrowserPool_NewContextWithOpts_ReleasesSlot(t *testing.T) {
 		t.Fatalf("a new context after releasing custom ones should not block/fail: %v", err)
 	}
 	pool.Release(bCtx)
+}
+
+// Every job shares one connection, so a session limit would cut whatever is
+// running when it is reached.
+func TestBrowserPool_AsksBrowserlessForNoSessionLimit(t *testing.T) {
+	var query url.Values
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query = r.URL.Query()
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	_, err := NewBrowserPool("ws"+strings.TrimPrefix(ts.URL, "http"), 1)
+	if err == nil || !strings.Contains(err.Error(), "could not connect to browserless") {
+		t.Skipf("playwright driver not available: %v", err)
+	}
+
+	if got := query.Get("timeout"); got != "0" {
+		t.Errorf("timeout = %q, want 0", got)
+	}
 }
