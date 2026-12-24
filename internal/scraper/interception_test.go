@@ -40,7 +40,7 @@ func TestScraper_CookieInjectionAdvanced(t *testing.T) {
 	
 	limiter := ratelimit.NewMemoryRateLimiter()
 	semaphore := ratelimit.NewMemorySemaphore(2)
-	engine := NewScraper(pool, 1024*1024, limiter, semaphore)
+	engine := NewScraper(pool, 1024*1024, limiter, semaphore, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -98,7 +98,7 @@ func TestScraper_NetworkInterception(t *testing.T) {
 	
 	limiter := ratelimit.NewMemoryRateLimiter()
 	semaphore := ratelimit.NewMemorySemaphore(2)
-	engine := NewScraper(pool, 1024*1024, limiter, semaphore)
+	engine := NewScraper(pool, 1024*1024, limiter, semaphore, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
