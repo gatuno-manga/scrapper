@@ -276,7 +276,15 @@ func TestFlareSolverr_FirstNavigationOfEveryPath(t *testing.T) {
 func TestSiteProxy_EveryPathGoesThroughIt(t *testing.T) {
 	pool := newBrowserPoolOrSkip(t)
 
-	for name, solved := range map[string]bool{"solved": true, "disabled": false} {
+	for name, tc := range map[string]struct {
+		flagged     bool
+		credentials bool
+		solved      bool
+	}{
+		"solved":                {flagged: true, solved: true},
+		"flagged, credentials":  {flagged: true, credentials: true},
+		"disabled, credentials": {credentials: true},
+	} {
 		for _, path := range scrapePaths {
 			if path.name == "test script" {
 				continue // ScrapingTestRequest has no proxy
@@ -284,13 +292,13 @@ func TestSiteProxy_EveryPathGoesThroughIt(t *testing.T) {
 			t.Run(name+"/"+path.name, func(t *testing.T) {
 				t.Parallel()
 				proxy := newFakeSite(t)
-				proxy.proxyAuth = "Basic " + base64.StdEncoding.EncodeToString([]byte("user:p@ss"))
+				config := models.WebsiteConfig{UseFlareSolverr: tc.flagged, ProxyURL: proxy.URL}
+				if tc.credentials {
+					proxy.proxyAuth = "Basic " + base64.StdEncoding.EncodeToString([]byte("user:p@ss"))
+					config.ProxyURL = strings.Replace(proxy.URL, "://", "://user:p%40ss@", 1)
+				}
 				solver := newFakeSolver(t, "site.test")
 				ctx, _ := jobContext(t)
-				config := models.WebsiteConfig{
-					UseFlareSolverr: solved,
-					ProxyURL:        strings.Replace(proxy.URL, "://", "://user:p%40ss@", 1),
-				}
 
 				err := path.run(ctx, newTestEngine(pool, solver.URL), "http://site.test", config)
 				if err != nil {
@@ -298,16 +306,19 @@ func TestSiteProxy_EveryPathGoesThroughIt(t *testing.T) {
 				}
 
 				got := proxy.firstVisit(t)
-				if !solved {
+				if !tc.solved {
 					if !strings.Contains(got.userAgent, defaultUAPart) {
 						t.Errorf("User-Agent = %q, want %q", got.userAgent, defaultUAPart)
+					}
+					if n := len(solver.received()); n != 0 {
+						t.Errorf("FlareSolverr got %d requests, want none", n)
 					}
 					return
 				}
 				if got.clearance != "token" {
 					t.Errorf("clearance through the proxy = %q, want token", got.clearance)
 				}
-				wantProxy := map[string]any{"url": proxy.URL, "username": "user", "password": "p@ss"}
+				wantProxy := map[string]any{"url": proxy.URL}
 				if got := solver.received()[0]["proxy"]; !reflect.DeepEqual(got, wantProxy) {
 					t.Errorf("FlareSolverr got proxy %v, want %v", got, wantProxy)
 				}
@@ -336,13 +347,17 @@ func TestSiteProxy_PlainImageDownloadGoesThroughIt(t *testing.T) {
 
 func TestSiteProxy_InvalidURLStopsTheJob(t *testing.T) {
 	config := models.WebsiteConfig{ProxyURL: "http://user:secret@proxy:port"}
+	ctx, log := jobContext(t)
 
-	_, _, err := newTestEngine(nil, "").newContext(context.Background(), "https://example.com", config, nil)
+	_, _, err := newTestEngine(nil, "").newContext(ctx, "https://example.com", config, nil)
 	if err == nil || !strings.Contains(err.Error(), "invalid proxyUrl") {
 		t.Fatalf("err = %v, want an invalid proxyUrl", err)
 	}
-	if strings.Contains(err.Error(), "secret") {
-		t.Errorf("the error leaks the proxy password: %v", err)
+	if !strings.Contains(log.String(), "level=ERROR") {
+		t.Error("the operator gets no error about the invalid proxyUrl")
+	}
+	if strings.Contains(err.Error()+log.String(), "secret") {
+		t.Errorf("the proxy password leaked: %v; log:\n%s", err, log)
 	}
 }
 

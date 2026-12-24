@@ -22,6 +22,9 @@ const clearanceCookie = "cf_clearance"
 func (s *Scraper) newContext(ctx context.Context, targetURL string, config models.WebsiteConfig, timings *PhaseTimings) (playwright.BrowserContext, models.WebsiteConfig, error) {
 	proxy, err := parseProxyURL(config.ProxyURL)
 	if err != nil {
+		// The covers and images handlers report a failed job as completed and
+		// log its error only at Debug.
+		obs.From(ctx).Error("job stopped", "target_url", targetURL, "error", err)
 		return nil, config, err
 	}
 

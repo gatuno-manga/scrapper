@@ -169,7 +169,7 @@ go tool pprof -http=:8080 http://localhost:6060/debug/pprof/heap
 | `BROWSER_URL` | WebSocket do Browserless. Vazio, o serviço abre um Chromium local. | - |
 | `BROWSER_POOL_SIZE` | Contextos de navegador simultâneos. Mínimo `1`. | `2` |
 | `CACHE_MAX_SIZE_MB` | Limite do cache de imagens interceptadas, em MB. Mínimo `1`. | `100` |
-| `FLARESOLVERR_URL` | Endereço do FlareSolverr, usado nos sites com `useFlareSolverr`. Se ele falhar, o job segue sem ele e registra um aviso. | `http://localhost:8191` |
+| `FLARESOLVERR_URL` | Endereço do FlareSolverr, usado nos sites com `useFlareSolverr`. Se ele falhar, o job segue sem ele e registra um aviso. O mesmo vale para sites cujo `proxyUrl` tem usuário e senha: o FlareSolverr às vezes ignora esse proxy e acessa o site direto. | `http://localhost:8191` |
 | `PLAYWRIGHT_DRIVER_PATH` | Diretório de um driver do Playwright já baixado, para não baixar de novo. A imagem de produção define esse valor. | - |
 | `LOG_LEVEL` | Nível de log: `debug`, `info`, `warn` ou `error`. | `info` |
 | `LOG_FORMAT` | Formato do log: `json` ou `text`. | `json` |

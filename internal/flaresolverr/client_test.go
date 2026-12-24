@@ -34,11 +34,6 @@ func TestSolve_SendsRequestAndConvertsSolution(t *testing.T) {
 		proxy     any
 	}{
 		{"with proxy", &url.URL{Scheme: "http", Host: "proxy:8888"}, map[string]any{"url": "http://proxy:8888"}},
-		{
-			"with proxy credentials",
-			&url.URL{Scheme: "http", Host: "proxy:8888", User: url.UserPassword("user", "p@ss")},
-			map[string]any{"url": "http://proxy:8888", "username": "user", "password": "p@ss"},
-		},
 		{"without proxy", nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -109,5 +104,23 @@ func TestSolve_UnusableAnswerIsAnError(t *testing.T) {
 				t.Errorf("err = %v, want it to mention %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+// FlareSolverr may skip a proxy that needs credentials and connect directly,
+// which exposes the server's IP to the site.
+func TestSolve_RefusesProxyWithCredentials(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("FlareSolverr was called")
+	}))
+	defer srv.Close()
+	siteProxy := &url.URL{Scheme: "http", Host: "proxy:8888", User: url.UserPassword("user", "secret")}
+
+	_, err := NewClient(srv.URL).Solve(context.Background(), "https://example.com", siteProxy)
+	if err == nil {
+		t.Fatal("the proxy was accepted")
+	}
+	if strings.Contains(err.Error(), "secret") {
+		t.Errorf("the error leaks the proxy password: %v", err)
 	}
 }

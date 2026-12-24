@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -41,22 +42,7 @@ type Solution struct {
 }
 
 type proxy struct {
-	URL      string  `json:"url"`
-	Username *string `json:"username,omitempty"`
-	Password *string `json:"password,omitempty"`
-}
-
-// newProxy moves the credentials out of the URL: FlareSolverr ignores a proxy
-// whose URL carries them, and answers "ok" after connecting directly.
-func newProxy(u *url.URL) *proxy {
-	if u.User == nil {
-		return &proxy{URL: u.String()}
-	}
-	bare := *u
-	bare.User = nil
-	username := u.User.Username()
-	password, _ := u.User.Password()
-	return &proxy{URL: bare.String(), Username: &username, Password: &password}
+	URL string `json:"url"`
 }
 
 type request struct {
@@ -75,7 +61,16 @@ type response struct {
 
 // Solve opens targetURL in FlareSolverr, through siteProxy when it is not
 // nil, and returns the resulting cookies and User-Agent.
+//
+// It refuses a proxy with credentials. FlareSolverr sets one up through a
+// Chrome extension whose files it deletes without waiting for Chrome to load
+// them; when Chrome loses that race, it connects directly and FlareSolverr
+// still answers "ok" (v3.5.0, one in three with four concurrent requests).
 func (c *Client) Solve(ctx context.Context, targetURL string, siteProxy *url.URL) (Solution, error) {
+	if siteProxy != nil && siteProxy.User != nil {
+		return Solution{}, errors.New("flaresolverr is not reliable with a proxy that needs credentials")
+	}
+
 	payload := request{
 		Cmd:               "request.get",
 		URL:               targetURL,
@@ -83,7 +78,7 @@ func (c *Client) Solve(ctx context.Context, targetURL string, siteProxy *url.URL
 		ReturnOnlyCookies: true,
 	}
 	if siteProxy != nil {
-		payload.Proxy = newProxy(siteProxy)
+		payload.Proxy = &proxy{URL: siteProxy.String()}
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
