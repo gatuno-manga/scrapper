@@ -379,10 +379,16 @@ func TestSiteProxy_UnsupportedProxyIsReported(t *testing.T) {
 	}
 }
 
-func TestParseProxyURL_AddsTheSchemePlaywrightImplies(t *testing.T) {
-	got, err := parseProxyURL("proxy.example.com:3128")
-	if err != nil || got.String() != "http://proxy.example.com:3128" {
-		t.Errorf("got %v, %v; want http://proxy.example.com:3128", got, err)
+func TestParseProxyURL_KeepsOnlyAProxyAddress(t *testing.T) {
+	for raw, want := range map[string]string{
+		"proxy.example.com:3128":               "http://proxy.example.com:3128",
+		"http://proxy.example.com:3128/":       "http://proxy.example.com:3128",
+		"http://user:pass@proxy.example.com/x": "http://user:pass@proxy.example.com",
+	} {
+		got, err := parseProxyURL(raw)
+		if err != nil || got.String() != want {
+			t.Errorf("parseProxyURL(%q) = %v, %v; want %s", raw, got, err, want)
+		}
 	}
 }
 

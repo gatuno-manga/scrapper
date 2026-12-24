@@ -22,7 +22,9 @@ func parseProxyURL(raw string) (*url.URL, error) {
 	if err != nil || u.Host == "" {
 		return nil, errors.New("invalid proxyUrl in the website config")
 	}
-	return u, nil
+	// FlareSolverr's Chrome rejects a proxy address with a path, even a lone
+	// slash, and FlareSolverr still answers "ok".
+	return &url.URL{Scheme: u.Scheme, User: u.User, Host: u.Host}, nil
 }
 
 // playwrightProxy passes the credentials apart from the server, where

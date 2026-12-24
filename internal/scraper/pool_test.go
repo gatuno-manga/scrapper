@@ -54,9 +54,8 @@ func TestBrowserPool_Concurrency(t *testing.T) {
 }
 
 // TestBrowserPool_NewContextWithOpts_ReleasesSlot guards against BUG-01: a
-// browser-pool slot acquired through NewContextWithOpts (the path taken for
-// requests with a custom proxy/User-Agent) must be returned by Release,
-// whatever its options. Before the fix, ScrapeChapter's
+// browser-pool slot acquired through NewContextWithOpts must be
+// returned by Release, whatever its options. Before the fix, ScrapeChapter's
 // cleanup closure called bCtx.Close() directly for these contexts instead of
 // going through Release, so the semaphore slot was never drained and the
 // pool exhausted permanently after poolSize such requests.
