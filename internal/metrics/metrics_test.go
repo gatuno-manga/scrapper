@@ -36,15 +36,16 @@ func TestBoundedDomain(t *testing.T) {
 // The slowest phases take from 10s to minutes. In the default buckets they all
 // land in +Inf, and no quantile can tell them apart.
 func TestPhaseDuration_BucketsCoverSlowPhases(t *testing.T) {
-	PhaseDurationSeconds.WithLabelValues("solve").Observe(16)
-	PhaseDurationSeconds.WithLabelValues("solve").Observe(90)
+	PhaseDurationSeconds.DeleteLabelValues("buckets-test")
+	PhaseDurationSeconds.WithLabelValues("buckets-test").Observe(16)
+	PhaseDurationSeconds.WithLabelValues("buckets-test").Observe(90)
 
 	rec := httptest.NewRecorder()
 	promhttp.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
 	for _, want := range []string{
-		`scraper_phase_duration_seconds_bucket{phase="solve",le="15"} 0`,
-		`scraper_phase_duration_seconds_bucket{phase="solve",le="20"} 1`,
-		`scraper_phase_duration_seconds_bucket{phase="solve",le="90"} 2`,
+		`scraper_phase_duration_seconds_bucket{phase="buckets-test",le="15"} 0`,
+		`scraper_phase_duration_seconds_bucket{phase="buckets-test",le="20"} 1`,
+		`scraper_phase_duration_seconds_bucket{phase="buckets-test",le="90"} 2`,
 	} {
 		if !strings.Contains(rec.Body.String(), want+"\n") {
 			t.Errorf("missing %s", want)
