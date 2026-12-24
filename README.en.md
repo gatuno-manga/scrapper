@@ -94,6 +94,12 @@ Gatuno Scraper is the Gatuno service that collects titles from their source webs
    go run github.com/mxschmitt/playwright-go/cmd/playwright install --with-deps
    ```
 
+   For sites with `useFlareSolverr`, also start FlareSolverr, which listens on `http://localhost:8191`:
+
+   ```sh
+   docker compose -f docker-compose.dev.yml up -d flaresolverr
+   ```
+
 5. Download the dependencies and start the service:
 
    ```sh
@@ -114,12 +120,13 @@ go run ./cmd/cli -mode book -url "https://example.com/manga/m1" -script "(() => 
 
 # Standalone script
 go run ./cmd/cli -mode test -url "https://example.com" -script "document.title"
+go run ./cmd/cli -mode test -url "https://example.com" -script "document.title" -flaresolverr
 
 # Chapter from a JSON request, in the same format as the chapter topic
 go run ./cmd/cli -mode json -file request.json
 ```
 
-`-bypass` turns on the wait for the Cloudflare challenge.
+`-bypass` turns on the wait for the Cloudflare challenge. `-flaresolverr`, only in `test` mode, solves the challenge with the FlareSolverr at `FLARESOLVERR_URL`.
 
 # 🩺 Health, Metrics and Profiling
 
