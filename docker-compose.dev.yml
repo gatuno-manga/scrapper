@@ -18,6 +18,9 @@ services:
             - tmp/
     env_file:
       - .env
+    environment:
+      - BROWSER_URL=ws://browserless:3000
+      - FLARESOLVERR_URL=http://flaresolverr:8191
     ports:
       - "6060:6060"
     depends_on:
