@@ -11,6 +11,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
+// phaseBuckets extends the defaults, which end at 10s: a FlareSolverr solve can
+// take 90s, a scroll 45s, and the download of a long chapter several minutes.
+var phaseBuckets = append(append([]float64{}, prometheus.DefBuckets...), 15, 20, 30, 45, 60, 90, 180, 300)
+
 var (
 	JobsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "scraper_jobs_total",
@@ -29,7 +33,7 @@ var (
 	PhaseDurationSeconds = promauto.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "scraper_phase_duration_seconds",
 		Help:    "Wall-clock time spent in each chapter-scrape phase.",
-		Buckets: prometheus.DefBuckets,
+		Buckets: phaseBuckets,
 	}, []string{"phase"})
 
 	DLQTotal = promauto.NewCounterVec(prometheus.CounterOpts{
