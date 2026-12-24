@@ -361,6 +361,24 @@ func TestSiteProxy_InvalidURLStopsTheJob(t *testing.T) {
 	}
 }
 
+// The URL is valid, but Chromium cannot authenticate to a SOCKS proxy.
+func TestSiteProxy_UnsupportedProxyIsReported(t *testing.T) {
+	pool := newBrowserPoolOrSkip(t)
+	config := models.WebsiteConfig{ProxyURL: "socks5://user:secret@127.0.0.1:1080"}
+	ctx, log := jobContext(t)
+
+	_, _, err := newTestEngine(pool, "").newContext(ctx, "https://example.com", config, nil)
+	if err == nil {
+		t.Fatal("the proxy was accepted")
+	}
+	if !strings.Contains(log.String(), "level=ERROR") {
+		t.Error("the operator gets no error about the unsupported proxy")
+	}
+	if strings.Contains(err.Error()+log.String(), "secret") {
+		t.Errorf("the proxy password leaked: %v; log:\n%s", err, log)
+	}
+}
+
 func TestParseProxyURL_AddsTheSchemePlaywrightImplies(t *testing.T) {
 	got, err := parseProxyURL("proxy.example.com:3128")
 	if err != nil || got.String() != "http://proxy.example.com:3128" {

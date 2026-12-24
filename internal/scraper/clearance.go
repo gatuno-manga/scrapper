@@ -20,10 +20,10 @@ const clearanceCookie = "cf_clearance"
 // cookies, which preparePage injects before navigating; when FlareSolverr
 // fails, the job goes on with the site's own.
 func (s *Scraper) newContext(ctx context.Context, targetURL string, config models.WebsiteConfig, timings *PhaseTimings) (playwright.BrowserContext, models.WebsiteConfig, error) {
+	// Failures are logged here because the covers and images handlers report a
+	// failed job as completed and log its error only at Debug.
 	proxy, err := parseProxyURL(config.ProxyURL)
 	if err != nil {
-		// The covers and images handlers report a failed job as completed and
-		// log its error only at Debug.
 		obs.From(ctx).Error("job stopped", "target_url", targetURL, "error", err)
 		return nil, config, err
 	}
@@ -54,6 +54,9 @@ func (s *Scraper) newContext(ctx context.Context, targetURL string, config model
 		opts.Proxy = playwrightProxy(proxy)
 	}
 	bCtx, err := s.pool.NewContextWithOpts(ctx, opts)
+	if err != nil && ctx.Err() == nil {
+		obs.From(ctx).Error("job stopped", "target_url", targetURL, "error", err)
+	}
 	return bCtx, config, err
 }
 
