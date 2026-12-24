@@ -25,7 +25,7 @@ var (
 
 	// PhaseDurationSeconds is fed from scraper.PhaseTimings (OBS-05) and only
 	// covers the chapter path today, since that's the only handler with a
-	// nav/prepare/scroll/extract/download/upload phase breakdown.
+	// solve/nav/prepare/scroll/extract/download/upload phase breakdown.
 	PhaseDurationSeconds = promauto.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "scraper_phase_duration_seconds",
 		Help:    "Wall-clock time spent in each chapter-scrape phase.",

@@ -8,6 +8,7 @@ package scraper
 // nil and the recording calls become no-ops.
 type PhaseTimings struct {
 	SemWaitMs int64
+	SolveMs   int64
 	NavMs     int64
 	PrepareMs int64
 	ScrollMs  int64

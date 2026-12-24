@@ -30,7 +30,7 @@ func TestScraper_ExecuteTestScript(t *testing.T) {
 	
 	limiter := ratelimit.NewMemoryRateLimiter()
 	semaphore := ratelimit.NewMemorySemaphore(2)
-	engine := NewScraper(pool, 1024*1024, limiter, semaphore)
+	engine := NewScraper(pool, 1024*1024, limiter, semaphore, nil)
 
 	// 3. Run Test
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -70,7 +70,7 @@ func TestScraper_ScrapeBook(t *testing.T) {
 	
 	limiter := ratelimit.NewMemoryRateLimiter()
 	semaphore := ratelimit.NewMemorySemaphore(2)
-	engine := NewScraper(pool, 1024*1024, limiter, semaphore)
+	engine := NewScraper(pool, 1024*1024, limiter, semaphore, nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -127,7 +127,7 @@ func TestScraper_ScrapeUpdateBook_WithComplexConfig(t *testing.T) {
 	
 	limiter := ratelimit.NewMemoryRateLimiter()
 	semaphore := ratelimit.NewMemorySemaphore(2)
-	engine := NewScraper(pool, 1024*1024, limiter, semaphore)
+	engine := NewScraper(pool, 1024*1024, limiter, semaphore, nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

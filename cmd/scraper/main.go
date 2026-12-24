@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gatuno/scraper/internal/config"
+	"github.com/gatuno/scraper/internal/flaresolverr"
 	"github.com/gatuno/scraper/internal/kafka"
 	"github.com/gatuno/scraper/internal/metrics"
 	"github.com/gatuno/scraper/internal/models"
@@ -70,7 +71,7 @@ func main() {
 	semaphore := ratelimit.NewRedisSemaphore(rdb, 2) // Max 2 browsers per domain globally
 
 	// Scraper
-	engine := scraper.NewScraper(pool, cfg.CacheMaxSizeMB*1024*1024, limiter, semaphore)
+	engine := scraper.NewScraper(pool, cfg.CacheMaxSizeMB*1024*1024, limiter, semaphore, flaresolverr.NewClient(cfg.FlareSolverrURL))
 
 	// Kafka
 	producer := kafka.NewProducer(cfg.KafkaBrokers, cfg.KafkaWriteTimeout, cfg.KafkaRequiredAcks, cfg.KafkaAllowAutoTopicCreation)
@@ -286,7 +287,7 @@ func handleChapterRequests(ctx context.Context, consumer *kafka.Consumer, produc
 				metrics.JobsTotal.WithLabelValues(cfg.TopicChapterRequested, "failed").Inc()
 				metrics.JobDurationSeconds.WithLabelValues(cfg.TopicChapterRequested).Observe(time.Since(jobStart).Seconds())
 				obs.From(jobCtx).Error("scrape failed", "error", err,
-					"sem_wait_ms", timings.SemWaitMs, "nav_ms", timings.NavMs, "prepare_ms", timings.PrepareMs)
+					"sem_wait_ms", timings.SemWaitMs, "solve_ms", timings.SolveMs, "nav_ms", timings.NavMs, "prepare_ms", timings.PrepareMs)
 				publishKeyedOrLog(jobCtx, producer, cfg.TopicChapterFailed, req.ChapterID, models.ScrapingChapterFailed{
 					JobID:     req.JobID,
 					ChapterID: req.ChapterID,
@@ -418,12 +419,18 @@ func handleChapterRequests(ctx context.Context, consumer *kafka.Consumer, produc
 			} {
 				metrics.PhaseDurationSeconds.WithLabelValues(phase).Observe(float64(ms) / 1000)
 			}
+			// Only sites with useFlareSolverr have this phase; the zeros of the
+			// others would hide its real duration.
+			if timings.SolveMs > 0 {
+				metrics.PhaseDurationSeconds.WithLabelValues("solve").Observe(float64(timings.SolveMs) / 1000)
+			}
 			metrics.JobsTotal.WithLabelValues(cfg.TopicChapterRequested, "ok").Inc()
 			metrics.JobDurationSeconds.WithLabelValues(cfg.TopicChapterRequested).Observe(time.Since(jobStart).Seconds())
 
 			obs.From(jobCtx).Info("chapter.completed",
 				"duration_ms", time.Since(jobStart).Milliseconds(),
 				"sem_wait_ms", timings.SemWaitMs,
+				"solve_ms", timings.SolveMs,
 				"nav_ms", timings.NavMs,
 				"prepare_ms", timings.PrepareMs,
 				"scroll_ms", timings.ScrollMs,

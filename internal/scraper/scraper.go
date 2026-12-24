@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gatuno/scraper/internal/flaresolverr"
 	"github.com/gatuno/scraper/internal/models"
 	"github.com/gatuno/scraper/internal/obs"
 	"github.com/gatuno/scraper/internal/ratelimit"
@@ -23,14 +24,16 @@ type Scraper struct {
 	cacheMaxSize int64
 	limiter      ratelimit.RateLimiter
 	semaphore    ratelimit.Semaphore
+	flareSolverr *flaresolverr.Client
 }
 
-func NewScraper(pool *BrowserPool, cacheMaxSize int64, limiter ratelimit.RateLimiter, semaphore ratelimit.Semaphore) *Scraper {
+func NewScraper(pool *BrowserPool, cacheMaxSize int64, limiter ratelimit.RateLimiter, semaphore ratelimit.Semaphore, flareSolverr *flaresolverr.Client) *Scraper {
 	return &Scraper{
 		pool:         pool,
 		cacheMaxSize: cacheMaxSize,
 		limiter:      limiter,
 		semaphore:    semaphore,
+		flareSolverr: flareSolverr,
 	}
 }
 
@@ -87,11 +90,11 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 		return "", nil, nil, func() {}, err
 	}
 
-	var bCtx playwright.BrowserContext
+	var opts *playwright.BrowserNewContextOptions
 
 	customUA := config.Headers["User-Agent"]
 	if config.ProxyURL != "" || customUA != "" {
-		opts := playwright.BrowserNewContextOptions{}
+		opts = &playwright.BrowserNewContextOptions{}
 		if config.ProxyURL != "" {
 			opts.Proxy = &playwright.Proxy{
 				Server: config.ProxyURL,
@@ -100,11 +103,9 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 		if customUA != "" {
 			opts.UserAgent = playwright.String(customUA)
 		}
-		bCtx, err = s.pool.NewContextWithOpts(ctx, opts)
-	} else {
-		bCtx, err = s.pool.Acquire(ctx)
 	}
 
+	bCtx, config, err := s.newContext(ctx, req.TargetURL, config, opts, timings)
 	if err != nil {
 		releaseSem()
 		return "", nil, nil, func() {}, err
@@ -423,7 +424,7 @@ func (s *Scraper) scrapeBookPage(ctx context.Context, in bookScrapeInput) (model
 	}
 	defer releaseSem()
 
-	bCtx, err := s.pool.Acquire(ctx)
+	bCtx, config, err := s.newContext(ctx, in.TargetURL, in.WebsiteConfig, nil, nil)
 	if err != nil {
 		return models.ScrapingBookCompleted{}, err
 	}
@@ -435,7 +436,7 @@ func (s *Scraper) scrapeBookPage(ctx context.Context, in bookScrapeInput) (model
 	}
 	defer page.Close()
 
-	if err := s.preparePage(ctx, page, bCtx, in.WebsiteConfig, in.TargetURL, nil, nil); err != nil {
+	if err := s.preparePage(ctx, page, bCtx, config, in.TargetURL, nil, nil); err != nil {
 		return models.ScrapingBookCompleted{}, err
 	}
 
@@ -543,7 +544,7 @@ func (s *Scraper) ScrapeCovers(ctx context.Context, req models.ScrapingCoversReq
 		return res, func() {}
 	}
 
-	bCtx, err := s.pool.Acquire(ctx)
+	bCtx, config, err := s.newContext(ctx, req.TargetURL, config, nil, nil)
 	if err != nil {
 		releaseSem()
 		res := make(chan ImageResult, 1)
@@ -599,7 +600,7 @@ func (s *Scraper) ScrapeImages(ctx context.Context, req models.ScrapingImagesReq
 		return res, func() {}
 	}
 
-	bCtx, err := s.pool.Acquire(ctx)
+	bCtx, config, err := s.newContext(ctx, targetURL, config, nil, nil)
 	if err != nil {
 		releaseSem()
 		res := make(chan ImageResult, 1)
@@ -644,7 +645,7 @@ func (s *Scraper) ExecuteTestScript(ctx context.Context, req models.ScrapingTest
 	}
 	defer releaseSem()
 
-	bCtx, err := s.pool.Acquire(ctx)
+	bCtx, config, err := s.newContext(ctx, req.TargetURL, models.WebsiteConfig{UseFlareSolverr: req.UseFlareSolverr}, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -656,7 +657,7 @@ func (s *Scraper) ExecuteTestScript(ctx context.Context, req models.ScrapingTest
 	}
 	defer page.Close()
 
-	if err := s.preparePage(ctx, page, bCtx, models.WebsiteConfig{}, req.TargetURL, nil, nil); err != nil {
+	if err := s.preparePage(ctx, page, bCtx, config, req.TargetURL, nil, nil); err != nil {
 		return nil, err
 	}
 
@@ -732,9 +733,14 @@ func (s *Scraper) preparePage(ctx context.Context, page playwright.Page, bCtx pl
 		page.SetExtraHTTPHeaders(config.Headers)
 	}
 
+	if config.UseFlareSolverr {
+		if err := overrideUserAgent(bCtx, page, config.Headers["User-Agent"]); err != nil {
+			obs.From(ctx).Warn("user agent override failed, cloudflare may challenge again", "target_url", targetURL, "error", err)
+		}
+	}
+
 	// Inject Cookies with enhanced attributes
 	if len(config.Cookies) > 0 {
-		var playwrightCookies []playwright.OptionalCookie
 		for _, c := range config.Cookies {
 			path := c.Path
 			if path == "" {
@@ -756,9 +762,12 @@ func (s *Scraper) preparePage(ctx context.Context, page playwright.Page, bCtx pl
 				ss := playwright.SameSiteAttribute(c.SameSite)
 				cookie.SameSite = &ss
 			}
-			playwrightCookies = append(playwrightCookies, cookie)
+			// One call per cookie: Playwright rejects the whole list when one
+			// entry is invalid, and a bad site cookie would drop the clearance.
+			if err := bCtx.AddCookies([]playwright.OptionalCookie{cookie}); err != nil {
+				obs.From(ctx).Warn("cookie injection failed", "target_url", targetURL, "cookie", c.Name, "error", err)
+			}
 		}
-		bCtx.AddCookies(playwrightCookies)
 	}
 	timeout := 60000.0
 	if config.EnableAdaptiveTimeouts && config.TimeoutMultipliers.Medium > 0 {
