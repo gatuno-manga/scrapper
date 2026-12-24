@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -40,7 +41,22 @@ type Solution struct {
 }
 
 type proxy struct {
-	URL string `json:"url"`
+	URL      string  `json:"url"`
+	Username *string `json:"username,omitempty"`
+	Password *string `json:"password,omitempty"`
+}
+
+// newProxy moves the credentials out of the URL: FlareSolverr ignores a proxy
+// whose URL carries them, and answers "ok" after connecting directly.
+func newProxy(u *url.URL) *proxy {
+	if u.User == nil {
+		return &proxy{URL: u.String()}
+	}
+	bare := *u
+	bare.User = nil
+	username := u.User.Username()
+	password, _ := u.User.Password()
+	return &proxy{URL: bare.String(), Username: &username, Password: &password}
 }
 
 type request struct {
@@ -57,17 +73,17 @@ type response struct {
 	Solution Solution `json:"solution"`
 }
 
-// Solve opens targetURL in FlareSolverr, through proxyURL when it is not
-// empty, and returns the resulting cookies and User-Agent.
-func (c *Client) Solve(ctx context.Context, targetURL, proxyURL string) (Solution, error) {
+// Solve opens targetURL in FlareSolverr, through siteProxy when it is not
+// nil, and returns the resulting cookies and User-Agent.
+func (c *Client) Solve(ctx context.Context, targetURL string, siteProxy *url.URL) (Solution, error) {
 	payload := request{
 		Cmd:               "request.get",
 		URL:               targetURL,
 		MaxTimeout:        maxTimeout.Milliseconds(),
 		ReturnOnlyCookies: true,
 	}
-	if proxyURL != "" {
-		payload.Proxy = &proxy{URL: proxyURL}
+	if siteProxy != nil {
+		payload.Proxy = newProxy(siteProxy)
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
