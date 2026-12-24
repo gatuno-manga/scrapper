@@ -126,7 +126,7 @@ go run ./cmd/cli -mode test -url "https://example.com" -script "document.title" 
 go run ./cmd/cli -mode json -file request.json
 ```
 
-`-bypass` turns on the wait for the Cloudflare challenge. `-flaresolverr`, only in `test` mode, solves the challenge with the FlareSolverr at `FLARESOLVERR_URL`.
+`-bypass` turns on the wait for the Cloudflare challenge; in `json` mode, the options come from the request's `websiteConfig`. `-flaresolverr`, only in `test` mode, solves the challenge with the FlareSolverr at `FLARESOLVERR_URL`.
 
 # 🩺 Health, Metrics and Profiling
 

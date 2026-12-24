@@ -636,7 +636,7 @@ func (s *Scraper) ExecuteTestScript(ctx context.Context, req models.ScrapingTest
 	}
 	defer releaseSem()
 
-	bCtx, config, err := s.newContext(ctx, req.TargetURL, models.WebsiteConfig{UseFlareSolverr: req.UseFlareSolverr}, nil)
+	bCtx, config, err := s.newContext(ctx, req.TargetURL, models.WebsiteConfig{UseFlareSolverr: req.UseFlareSolverr, CloudflareBypass: req.CloudflareBypass}, nil)
 	if err != nil {
 		return nil, err
 	}

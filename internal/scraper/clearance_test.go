@@ -353,6 +353,21 @@ func TestParseProxyURL_AddsTheSchemePlaywrightImplies(t *testing.T) {
 	}
 }
 
+func TestExecuteTestScript_HonoursCloudflareBypass(t *testing.T) {
+	pool := newBrowserPoolOrSkip(t)
+	site := newFakeSite(t)
+	ctx, log := jobContext(t)
+
+	req := models.ScrapingTestRequest{TargetURL: site.URL, Script: "document.title", CloudflareBypass: true}
+	if _, err := newTestEngine(pool, "").ExecuteTestScript(ctx, req); err != nil {
+		t.Fatalf("job failed: %v", err)
+	}
+
+	if !strings.Contains(log.String(), "cloudflare bypass enabled") {
+		t.Errorf("the bypass wait did not run; log:\n%s", log)
+	}
+}
+
 // Losing the site's options here would send the job out through the server's
 // own IP without any warning.
 func TestFlareSolverr_UnsolvedChapterKeepsTheSiteOptions(t *testing.T) {
