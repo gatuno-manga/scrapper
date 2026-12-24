@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/gatuno/scraper/internal/metrics"
+	"github.com/gatuno/scraper/internal/obs"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
@@ -24,7 +25,7 @@ func NewRedisSemaphore(rdb *redis.Client, maxConcurrency int) *RedisSemaphore {
 	return &RedisSemaphore{
 		rdb:            rdb,
 		maxConcurrency: maxConcurrency,
-		timeout:        10 * time.Minute, // Maximum time a job can hold the lock globally
+		timeout:        10 * time.Minute, // How long the slot of a process that died stays taken
 	}
 }
 
@@ -77,7 +78,9 @@ func (s *RedisSemaphore) Acquire(ctx context.Context, domain string) (func(), er
 		if allowed, ok := res.(int64); ok && allowed == 1 {
 			metrics.SemaphoreWaitSeconds.WithLabelValues(metrics.BoundedDomain(domain)).Observe(time.Since(start).Seconds())
 			// Acquired successfully
+			stopRenewing := s.keepRenewing(ctx, key, id)
 			return func() {
+				stopRenewing()
 				// Use Background context to guarantee release even if parent context timed out
 				s.rdb.Eval(context.Background(), releaseScript, []string{key}, id)
 			}, nil
@@ -90,5 +93,40 @@ func (s *RedisSemaphore) Acquire(ctx context.Context, domain string) (func(), er
 		case <-time.After(3 * time.Second):
 			// retry
 		}
+	}
+}
+
+// keepRenewing extends the lease of a held slot until the returned function is
+// called. That function waits for a renewal in progress, which would otherwise
+// take the slot again after its release.
+func (s *RedisSemaphore) keepRenewing(ctx context.Context, key, id string) (stop func()) {
+	// A canceled job still uses its browser until it releases the slot.
+	renewCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(s.timeout / 3)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-renewCtx.Done():
+				return
+			case <-ticker.C:
+			}
+			_, err := s.rdb.TxPipelined(renewCtx, func(pipe redis.Pipeliner) error {
+				pipe.ZAdd(renewCtx, key, redis.Z{Score: float64(time.Now().Add(s.timeout).Unix()), Member: id})
+				pipe.Expire(renewCtx, key, s.timeout+5*time.Second)
+				return nil
+			})
+			if err != nil && renewCtx.Err() == nil {
+				obs.From(ctx).Warn("semaphore renewal failed", "key", key, "error", err)
+			}
+		}
+	}()
+
+	return func() {
+		cancel()
+		<-done
 	}
 }
