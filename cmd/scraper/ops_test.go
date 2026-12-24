@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -88,5 +89,28 @@ func TestPprof_GatedByConfig(t *testing.T) {
 	enabled.ServeHTTP(rec, httptest.NewRequest("GET", "/debug/pprof/", nil))
 	if rec.Code != 200 {
 		t.Fatalf("expected /debug/pprof/ to be available when PprofEnabled=true, got %d", rec.Code)
+	}
+}
+
+// TestHealthcheck_MirrorsReadyz guards the container HEALTHCHECK: the
+// distroless image has no curl, so `scraper healthcheck` is the only probe,
+// and it must turn a not-ready /readyz into a failing exit code.
+func TestHealthcheck_MirrorsReadyz(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		want   int
+	}{{200, 0}, {503, 1}} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/readyz" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(tc.status)
+		}))
+		addr := strings.TrimPrefix(srv.URL, "http://")
+		if got := runHealthcheck(addr); got != tc.want {
+			t.Errorf("/readyz=%d: expected exit %d, got %d", tc.status, tc.want, got)
+		}
+		srv.Close()
 	}
 }

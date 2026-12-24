@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/pprof"
 	"time"
@@ -77,4 +78,24 @@ func startOpsServer(cfg config.Config, rdb *redis.Client, pool *scraper.BrowserP
 		}
 	}()
 	return srv
+}
+
+// runHealthcheck backs `scraper healthcheck`, the image's HEALTHCHECK. The
+// runtime image is distroless (no shell, no curl), so the binary probes its
+// own /readyz and reports the result as an exit code.
+func runHealthcheck(opsAddr string) int {
+	_, port, err := net.SplitHostPort(opsAddr)
+	if err != nil {
+		return 1
+	}
+	client := http.Client{Timeout: 4 * time.Second}
+	resp, err := client.Get("http://" + net.JoinHostPort("127.0.0.1", port) + "/readyz")
+	if err != nil {
+		return 1
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 1
+	}
+	return 0
 }

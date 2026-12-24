@@ -1,13 +1,16 @@
 .git
 .github
 .gitignore
-.env
+.gitattributes
+.claude
+.env*
 .commitlintrc.json
 lefthook.yml
 debug_request.json
+.dockerignore
 Dockerfile*
 docker-compose*
-README.md
+README*.md
 LICENSE
 tmp
 bin
@@ -15,3 +18,5 @@ cli
 node_modules
 vendor/
 *.log
+*.out
+*.prof

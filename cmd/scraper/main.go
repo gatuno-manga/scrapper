@@ -33,6 +33,9 @@ func main() {
 		slog.Error("invalid configuration", "error", err)
 		os.Exit(1)
 	}
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		os.Exit(runHealthcheck(cfg.OpsAddr))
+	}
 	obs.Setup(obs.ParseLevel(cfg.LogLevel), cfg.LogFormat)
 
 	// Storage
