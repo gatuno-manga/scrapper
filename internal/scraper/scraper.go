@@ -128,6 +128,13 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 		return "", nil, nil, func() {}, err
 	}
 
+	if config.UseScreenshotMode {
+		if err := applyViewport(page); err != nil {
+			cleanup()
+			return "", nil, nil, func() {}, err
+		}
+	}
+
 	titleSelector := config.ChapterTitleSelector
 	var scrapedTitle string
 	if titleSelector != "" {
@@ -175,6 +182,12 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 		return "", nil, nil, func() {}, err
 	}
 	obs.From(ctx).Info("found images via selectors", "count", count)
+
+	if config.UseScreenshotMode {
+		// The chapter handler indexes the URLs by ImageResult.Index, so there
+		// is one per element even though none of them has a URL.
+		return scrapedTitle, make([]string, count), captureElements(ctx, imageLocators, count), cleanup, nil
+	}
 
 	extractStart := time.Now()
 	imageUrls := make([]string, 0, count)
