@@ -108,9 +108,10 @@ type ImageProcessingRequested struct {
 }
 
 type ScrapingTestRequest struct {
-	TargetURL       string `json:"targetUrl"`
-	Script          string `json:"script"`
-	UseFlareSolverr bool   `json:"useFlareSolverr"`
+	TargetURL        string `json:"targetUrl"`
+	Script           string `json:"script"`
+	UseFlareSolverr  bool   `json:"useFlareSolverr"`
+	CloudflareBypass bool   `json:"cloudflareBypass"`
 }
 
 type ScrapingUpdateBookRequest struct {

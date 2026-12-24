@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -57,17 +59,26 @@ type response struct {
 	Solution Solution `json:"solution"`
 }
 
-// Solve opens targetURL in FlareSolverr, through proxyURL when it is not
-// empty, and returns the resulting cookies and User-Agent.
-func (c *Client) Solve(ctx context.Context, targetURL, proxyURL string) (Solution, error) {
+// Solve opens targetURL in FlareSolverr, through siteProxy when it is not
+// nil, and returns the resulting cookies and User-Agent.
+//
+// It refuses a proxy with credentials. FlareSolverr sets one up through a
+// Chrome extension whose files it deletes without waiting for Chrome to load
+// them; when Chrome loses that race, it connects directly and FlareSolverr
+// still answers "ok" (v3.5.0, one in three with four concurrent requests).
+func (c *Client) Solve(ctx context.Context, targetURL string, siteProxy *url.URL) (Solution, error) {
+	if siteProxy != nil && siteProxy.User != nil {
+		return Solution{}, errors.New("flaresolverr is not reliable with a proxy that needs credentials")
+	}
+
 	payload := request{
 		Cmd:               "request.get",
 		URL:               targetURL,
 		MaxTimeout:        maxTimeout.Milliseconds(),
 		ReturnOnlyCookies: true,
 	}
-	if proxyURL != "" {
-		payload.Proxy = &proxy{URL: proxyURL}
+	if siteProxy != nil {
+		payload.Proxy = &proxy{URL: siteProxy.String()}
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {

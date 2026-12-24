@@ -3,6 +3,7 @@ package scraper
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -67,13 +68,21 @@ type visit struct{ path, userAgent, clearance string }
 // server it also answers absolute-URI requests, so it doubles as a proxy.
 type fakeSite struct {
 	*httptest.Server
-	mu     sync.Mutex
-	visits []visit
+	proxyAuth  string // Proxy-Authorization it demands, when set
+	forbidOnce string // path that answers 403 to its first request
+	mu         sync.Mutex
+	visits     []visit
 }
 
 func newFakeSite(t *testing.T) *fakeSite {
 	f := &fakeSite{}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asProxy := r.Method == http.MethodConnect || r.URL.IsAbs()
+		if asProxy && f.proxyAuth != "" && r.Header.Get("Proxy-Authorization") != f.proxyAuth {
+			w.Header().Set("Proxy-Authenticate", `Basic realm="proxy"`)
+			w.WriteHeader(http.StatusProxyAuthRequired)
+			return
+		}
 		if r.Method == http.MethodConnect {
 			f.tunnelToItself(w)
 			return
@@ -84,7 +93,15 @@ func newFakeSite(t *testing.T) *fakeSite {
 		}
 		f.mu.Lock()
 		f.visits = append(f.visits, v)
+		forbidden := r.URL.Path == f.forbidOnce
+		if forbidden {
+			f.forbidOnce = ""
+		}
 		f.mu.Unlock()
+		if forbidden {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, ".jpg") {
 			w.Header().Set("Content-Type", "image/jpeg")
 			fmt.Fprint(w, "image")
@@ -254,33 +271,139 @@ func TestFlareSolverr_FirstNavigationOfEveryPath(t *testing.T) {
 	}
 }
 
-// A clearance obtained through the site's proxy belongs to the proxy's IP, so
-// the job has to leave through the same proxy.
-func TestFlareSolverr_SolvedJobUsesTheSiteProxy(t *testing.T) {
+// Without the proxy the job goes out through the server's own IP: a site that
+// needs the proxy refuses it, and a clearance obtained through it is worthless.
+func TestSiteProxy_EveryPathGoesThroughIt(t *testing.T) {
 	pool := newBrowserPoolOrSkip(t)
 
-	for _, path := range scrapePaths {
-		if path.name == "test script" {
-			continue // ScrapingTestRequest has no proxy
+	for name, tc := range map[string]struct {
+		flagged     bool
+		credentials bool
+		solved      bool
+	}{
+		"solved":                {flagged: true, solved: true},
+		"flagged, credentials":  {flagged: true, credentials: true},
+		"disabled, credentials": {credentials: true},
+	} {
+		for _, path := range scrapePaths {
+			if path.name == "test script" {
+				continue // ScrapingTestRequest has no proxy
+			}
+			t.Run(name+"/"+path.name, func(t *testing.T) {
+				t.Parallel()
+				proxy := newFakeSite(t)
+				config := models.WebsiteConfig{UseFlareSolverr: tc.flagged, ProxyURL: proxy.URL}
+				if tc.credentials {
+					proxy.proxyAuth = "Basic " + base64.StdEncoding.EncodeToString([]byte("user:p@ss"))
+					config.ProxyURL = strings.Replace(proxy.URL, "://", "://user:p%40ss@", 1)
+				}
+				solver := newFakeSolver(t, "site.test")
+				ctx, _ := jobContext(t)
+
+				err := path.run(ctx, newTestEngine(pool, solver.URL), "http://site.test", config)
+				if err != nil {
+					t.Fatalf("job failed: %v", err)
+				}
+
+				got := proxy.firstVisit(t)
+				if !tc.solved {
+					if !strings.Contains(got.userAgent, defaultUAPart) {
+						t.Errorf("User-Agent = %q, want %q", got.userAgent, defaultUAPart)
+					}
+					if n := len(solver.received()); n != 0 {
+						t.Errorf("FlareSolverr got %d requests, want none", n)
+					}
+					return
+				}
+				if got.clearance != "token" {
+					t.Errorf("clearance through the proxy = %q, want token", got.clearance)
+				}
+				wantProxy := map[string]any{"url": proxy.URL}
+				if got := solver.received()[0]["proxy"]; !reflect.DeepEqual(got, wantProxy) {
+					t.Errorf("FlareSolverr got proxy %v, want %v", got, wantProxy)
+				}
+			})
 		}
-		t.Run(path.name, func(t *testing.T) {
-			t.Parallel()
-			proxy := newFakeSite(t)
-			solver := newFakeSolver(t, "site.test")
-			ctx, _ := jobContext(t)
+	}
+}
 
-			err := path.run(ctx, newTestEngine(pool, solver.URL), "http://site.test", models.WebsiteConfig{UseFlareSolverr: true, ProxyURL: proxy.URL})
-			if err != nil {
-				t.Fatalf("job failed: %v", err)
-			}
+func TestSiteProxy_PlainImageDownloadGoesThroughIt(t *testing.T) {
+	pool := newBrowserPoolOrSkip(t)
+	proxy := newFakeSite(t)
+	proxy.proxyAuth = "Basic " + base64.StdEncoding.EncodeToString([]byte("user:p@ss"))
+	proxy.forbidOnce = "/cover.jpg" // makes the browser's download fail
+	ctx, log := jobContext(t)
+	config := models.WebsiteConfig{ProxyURL: strings.Replace(proxy.URL, "://", "://user:p%40ss@", 1)}
+	req := models.ScrapingCoversRequest{TargetURL: "http://site.test", Covers: []models.CoverInfo{{URL: "http://site.test/cover.jpg"}}}
 
-			if got := solver.received()[0]["proxy"]; !reflect.DeepEqual(got, map[string]any{"url": proxy.URL}) {
-				t.Errorf("FlareSolverr got proxy %v, want %s", got, proxy.URL)
-			}
-			if got := proxy.firstVisit(t); got.clearance != "token" {
-				t.Errorf("clearance through the proxy = %q, want token", got.clearance)
-			}
-		})
+	if err := drain(newTestEngine(pool, "").ScrapeCovers(ctx, req, config)); err != nil {
+		t.Fatalf("download failed: %v", err)
+	}
+
+	if !strings.Contains(log.String(), "browser api request non-200") {
+		t.Fatalf("the plain download was never tried; log:\n%s", log)
+	}
+}
+
+func TestSiteProxy_InvalidURLStopsTheJob(t *testing.T) {
+	config := models.WebsiteConfig{ProxyURL: "http://user:secret@proxy:port"}
+	ctx, log := jobContext(t)
+
+	_, _, err := newTestEngine(nil, "").newContext(ctx, "https://example.com", config, nil)
+	if err == nil || !strings.Contains(err.Error(), "invalid proxyUrl") {
+		t.Fatalf("err = %v, want an invalid proxyUrl", err)
+	}
+	if !strings.Contains(log.String(), "level=ERROR") {
+		t.Error("the operator gets no error about the invalid proxyUrl")
+	}
+	if strings.Contains(err.Error()+log.String(), "secret") {
+		t.Errorf("the proxy password leaked: %v; log:\n%s", err, log)
+	}
+}
+
+// The URL is valid, but Chromium cannot authenticate to a SOCKS proxy.
+func TestSiteProxy_UnsupportedProxyIsReported(t *testing.T) {
+	pool := newBrowserPoolOrSkip(t)
+	config := models.WebsiteConfig{ProxyURL: "socks5://user:secret@127.0.0.1:1080"}
+	ctx, log := jobContext(t)
+
+	_, _, err := newTestEngine(pool, "").newContext(ctx, "https://example.com", config, nil)
+	if err == nil {
+		t.Fatal("the proxy was accepted")
+	}
+	if !strings.Contains(log.String(), "level=ERROR") {
+		t.Error("the operator gets no error about the unsupported proxy")
+	}
+	if strings.Contains(err.Error()+log.String(), "secret") {
+		t.Errorf("the proxy password leaked: %v; log:\n%s", err, log)
+	}
+}
+
+func TestParseProxyURL_KeepsOnlyAProxyAddress(t *testing.T) {
+	for raw, want := range map[string]string{
+		"proxy.example.com:3128":               "http://proxy.example.com:3128",
+		"http://proxy.example.com:3128/":       "http://proxy.example.com:3128",
+		"http://user:pass@proxy.example.com/x": "http://user:pass@proxy.example.com",
+	} {
+		got, err := parseProxyURL(raw)
+		if err != nil || got.String() != want {
+			t.Errorf("parseProxyURL(%q) = %v, %v; want %s", raw, got, err, want)
+		}
+	}
+}
+
+func TestExecuteTestScript_HonoursCloudflareBypass(t *testing.T) {
+	pool := newBrowserPoolOrSkip(t)
+	site := newFakeSite(t)
+	ctx, log := jobContext(t)
+
+	req := models.ScrapingTestRequest{TargetURL: site.URL, Script: "document.title", CloudflareBypass: true}
+	if _, err := newTestEngine(pool, "").ExecuteTestScript(ctx, req); err != nil {
+		t.Fatalf("job failed: %v", err)
+	}
+
+	if !strings.Contains(log.String(), "cloudflare bypass enabled") {
+		t.Errorf("the bypass wait did not run; log:\n%s", log)
 	}
 }
 
@@ -315,39 +438,50 @@ func TestFlareSolverr_UnsolvedChapterKeepsTheSiteOptions(t *testing.T) {
 
 // Browserless drives every page with its own puppeteer, which overrides the
 // User-Agent of the Playwright context with the one of the headless browser.
-func TestFlareSolverr_UserAgentWinsOverAnotherCDPClient(t *testing.T) {
+func TestUserAgent_WinsOverAnotherCDPClient(t *testing.T) {
 	pool := newBrowserPoolOrSkip(t)
-	site := newFakeSite(t)
-	solver := newFakeSolver(t, "127.0.0.1")
-	ctx, _ := jobContext(t)
-	engine := newTestEngine(pool, solver.URL)
 
-	bCtx, config, err := engine.newContext(ctx, site.URL, models.WebsiteConfig{UseFlareSolverr: true}, nil, nil)
-	if err != nil {
-		t.Fatalf("newContext failed: %v", err)
-	}
-	defer pool.Release(bCtx)
-	page, err := bCtx.NewPage()
-	if err != nil {
-		t.Fatalf("NewPage failed: %v", err)
-	}
-	other, err := bCtx.NewCDPSession(page)
-	if err != nil {
-		t.Fatalf("NewCDPSession failed: %v", err)
-	}
-	if _, err := other.Send("Network.setUserAgentOverride", map[string]any{"userAgent": "HeadlessChrome"}); err != nil {
-		t.Fatalf("override failed: %v", err)
-	}
+	for name, tc := range map[string]struct {
+		config models.WebsiteConfig
+		want   string
+	}{
+		"solved":     {models.WebsiteConfig{UseFlareSolverr: true}, solverUA},
+		"configured": {models.WebsiteConfig{Headers: map[string]string{"user-agent": "site-agent"}}, "site-agent"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			site := newFakeSite(t)
+			ctx, _ := jobContext(t)
+			engine := newTestEngine(pool, newFakeSolver(t, "127.0.0.1").URL)
 
-	if err := engine.preparePage(ctx, page, bCtx, config, site.URL, nil, nil); err != nil {
-		t.Fatalf("preparePage failed: %v", err)
-	}
+			bCtx, config, err := engine.newContext(ctx, site.URL, tc.config, nil)
+			if err != nil {
+				t.Fatalf("newContext failed: %v", err)
+			}
+			defer pool.Release(bCtx)
+			page, err := bCtx.NewPage()
+			if err != nil {
+				t.Fatalf("NewPage failed: %v", err)
+			}
+			other, err := bCtx.NewCDPSession(page)
+			if err != nil {
+				t.Fatalf("NewCDPSession failed: %v", err)
+			}
+			if _, err := other.Send("Network.setUserAgentOverride", map[string]any{"userAgent": "HeadlessChrome"}); err != nil {
+				t.Fatalf("override failed: %v", err)
+			}
 
-	if got := site.firstVisit(t).userAgent; got != solverUA {
-		t.Errorf("User-Agent sent = %q, want %q", got, solverUA)
-	}
-	if got, _ := page.Evaluate("navigator.userAgent"); got != solverUA {
-		t.Errorf("navigator.userAgent = %v, want %q", got, solverUA)
+			if err := engine.preparePage(ctx, page, bCtx, config, site.URL, nil, nil); err != nil {
+				t.Fatalf("preparePage failed: %v", err)
+			}
+
+			if got := site.firstVisit(t).userAgent; got != tc.want {
+				t.Errorf("User-Agent sent = %q, want %q", got, tc.want)
+			}
+			if got, _ := page.Evaluate("navigator.userAgent"); got != tc.want {
+				t.Errorf("navigator.userAgent = %v, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -383,7 +517,7 @@ func TestFlareSolverr_InvalidSiteCookieKeepsTheClearance(t *testing.T) {
 
 // The wait for FlareSolverr can reach 90s; without its own phase, a slow
 // chapter would show a duration that no phase explains.
-func TestFlareSolverr_FailedSolveRecordsItsTimeAndClearsTheFlag(t *testing.T) {
+func TestFlareSolverr_SolveTimeIsRecorded(t *testing.T) {
 	const delay = 50 * time.Millisecond
 	solver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(delay)
@@ -394,7 +528,7 @@ func TestFlareSolverr_FailedSolveRecordsItsTimeAndClearsTheFlag(t *testing.T) {
 	ctx, _ := jobContext(t)
 
 	timings := &PhaseTimings{}
-	bCtx, config, err := newTestEngine(pool, solver.URL).newContext(ctx, "https://example.com", models.WebsiteConfig{UseFlareSolverr: true}, nil, timings)
+	bCtx, _, err := newTestEngine(pool, solver.URL).newContext(ctx, "https://example.com", models.WebsiteConfig{UseFlareSolverr: true}, timings)
 	if err != nil {
 		t.Fatalf("newContext failed: %v", err)
 	}
@@ -402,9 +536,6 @@ func TestFlareSolverr_FailedSolveRecordsItsTimeAndClearsTheFlag(t *testing.T) {
 
 	if timings.SolveMs < delay.Milliseconds() {
 		t.Errorf("SolveMs = %d, want at least %d", timings.SolveMs, delay.Milliseconds())
-	}
-	if config.UseFlareSolverr {
-		t.Error("the config still claims a clearance after a failed solve")
 	}
 }
 
@@ -481,7 +612,7 @@ func TestFlareSolverr_CancelledJobDoesNotFallBack(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	_, _, err := newTestEngine(nil, solver.URL).newContext(ctx, "https://example.com", models.WebsiteConfig{UseFlareSolverr: true}, nil, nil)
+	_, _, err := newTestEngine(nil, solver.URL).newContext(ctx, "https://example.com", models.WebsiteConfig{UseFlareSolverr: true}, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("err = %v, want context.Canceled", err)
 	}

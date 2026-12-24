@@ -65,7 +65,12 @@ func main() {
 			os.Exit(1)
 		}
 
-		title, _, results, cleanup, err := engine.ScrapeChapter(ctx, req, models.WebsiteConfig{}, nil)
+		var wc models.WebsiteConfig
+		if req.WebsiteConfig != nil {
+			wc = *req.WebsiteConfig
+		}
+
+		title, _, results, cleanup, err := engine.ScrapeChapter(ctx, req, wc, nil)
 		defer cleanup()
 		if err != nil {
 			slog.Error("scrape failed", "error", err)
@@ -139,9 +144,10 @@ func main() {
 			os.Exit(1)
 		}
 		req := models.ScrapingTestRequest{
-			TargetURL:       *url,
-			Script:          *script,
-			UseFlareSolverr: *useFlareSolverr,
+			TargetURL:        *url,
+			Script:           *script,
+			UseFlareSolverr:  *useFlareSolverr,
+			CloudflareBypass: *bypass,
 		}
 		res, err := engine.ExecuteTestScript(ctx, req)
 		if err != nil {

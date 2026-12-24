@@ -90,22 +90,7 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 		return "", nil, nil, func() {}, err
 	}
 
-	var opts *playwright.BrowserNewContextOptions
-
-	customUA := config.Headers["User-Agent"]
-	if config.ProxyURL != "" || customUA != "" {
-		opts = &playwright.BrowserNewContextOptions{}
-		if config.ProxyURL != "" {
-			opts.Proxy = &playwright.Proxy{
-				Server: config.ProxyURL,
-			}
-		}
-		if customUA != "" {
-			opts.UserAgent = playwright.String(customUA)
-		}
-	}
-
-	bCtx, config, err := s.newContext(ctx, req.TargetURL, config, opts, timings)
+	bCtx, config, err := s.newContext(ctx, req.TargetURL, config, timings)
 	if err != nil {
 		releaseSem()
 		return "", nil, nil, func() {}, err
@@ -262,6 +247,12 @@ func (s *Scraper) ScrapeBatchImages(ctx context.Context, page playwright.Page, c
 
 		var wg sync.WaitGroup
 		client := &http.Client{Timeout: 30 * time.Second}
+		if config.ProxyURL != "" {
+			transport := http.DefaultTransport.(*http.Transport).Clone()
+			transport.Proxy = func(*http.Request) (*url.URL, error) { return parseProxyURL(config.ProxyURL) }
+			defer transport.CloseIdleConnections()
+			client.Transport = transport
+		}
 
 		for w := 0; w < numWorkers; w++ {
 			wg.Add(1)
@@ -424,7 +415,7 @@ func (s *Scraper) scrapeBookPage(ctx context.Context, in bookScrapeInput) (model
 	}
 	defer releaseSem()
 
-	bCtx, config, err := s.newContext(ctx, in.TargetURL, in.WebsiteConfig, nil, nil)
+	bCtx, config, err := s.newContext(ctx, in.TargetURL, in.WebsiteConfig, nil)
 	if err != nil {
 		return models.ScrapingBookCompleted{}, err
 	}
@@ -544,7 +535,7 @@ func (s *Scraper) ScrapeCovers(ctx context.Context, req models.ScrapingCoversReq
 		return res, func() {}
 	}
 
-	bCtx, config, err := s.newContext(ctx, req.TargetURL, config, nil, nil)
+	bCtx, config, err := s.newContext(ctx, req.TargetURL, config, nil)
 	if err != nil {
 		releaseSem()
 		res := make(chan ImageResult, 1)
@@ -600,7 +591,7 @@ func (s *Scraper) ScrapeImages(ctx context.Context, req models.ScrapingImagesReq
 		return res, func() {}
 	}
 
-	bCtx, config, err := s.newContext(ctx, targetURL, config, nil, nil)
+	bCtx, config, err := s.newContext(ctx, targetURL, config, nil)
 	if err != nil {
 		releaseSem()
 		res := make(chan ImageResult, 1)
@@ -645,7 +636,7 @@ func (s *Scraper) ExecuteTestScript(ctx context.Context, req models.ScrapingTest
 	}
 	defer releaseSem()
 
-	bCtx, config, err := s.newContext(ctx, req.TargetURL, models.WebsiteConfig{UseFlareSolverr: req.UseFlareSolverr}, nil, nil)
+	bCtx, config, err := s.newContext(ctx, req.TargetURL, models.WebsiteConfig{UseFlareSolverr: req.UseFlareSolverr, CloudflareBypass: req.CloudflareBypass}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -733,9 +724,9 @@ func (s *Scraper) preparePage(ctx context.Context, page playwright.Page, bCtx pl
 		page.SetExtraHTTPHeaders(config.Headers)
 	}
 
-	if config.UseFlareSolverr {
-		if err := overrideUserAgent(bCtx, page, config.Headers["User-Agent"]); err != nil {
-			obs.From(ctx).Warn("user agent override failed, cloudflare may challenge again", "target_url", targetURL, "error", err)
+	if ua := userAgent(config.Headers); ua != "" {
+		if err := overrideUserAgent(bCtx, page, ua); err != nil {
+			obs.From(ctx).Warn("user agent override failed", "target_url", targetURL, "error", err)
 		}
 	}
 

@@ -148,33 +148,13 @@ func (p *BrowserPool) IsConnected() bool {
 	return p.browser != nil && p.browser.IsConnected()
 }
 
-func (p *BrowserPool) Acquire(ctx context.Context) (playwright.BrowserContext, error) {
-	select {
-	case p.sem <- struct{}{}:
-		metrics.BrowserPoolInUse.Inc()
-		if err := p.ensureBrowser(ctx); err != nil {
-			<-p.sem
-			metrics.BrowserPoolInUse.Dec()
-			return nil, err
-		}
-
-		bCtx, err := p.browser.NewContext(playwright.BrowserNewContextOptions{
-			UserAgent: playwright.String("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"),
-			Viewport: &playwright.Size{
-				Width:  1920,
-				Height: 1080,
-			},
-			BypassCSP:         playwright.Bool(true),
-			IgnoreHttpsErrors: playwright.Bool(true),
-		})
-		if err != nil {
-			<-p.sem
-			metrics.BrowserPoolInUse.Dec()
-			return nil, err
-		}
-		return bCtx, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+func defaultContextOptions() playwright.BrowserNewContextOptions {
+	return playwright.BrowserNewContextOptions{
+		UserAgent: playwright.String("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"),
+		Viewport: &playwright.Size{
+			Width:  1920,
+			Height: 1080,
+		},
 	}
 }
 
@@ -217,7 +197,7 @@ func (p *BrowserPool) Release(bCtx playwright.BrowserContext) {
 	case <-p.sem:
 		metrics.BrowserPoolInUse.Dec()
 	default:
-		// Should not happen if Acquire/Release are balanced
+		// Should not happen if NewContextWithOpts/Release are balanced
 	}
 }
 

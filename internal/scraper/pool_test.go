@@ -20,13 +20,13 @@ func TestBrowserPool_Concurrency(t *testing.T) {
 	defer cancel()
 
 	// 1. Acquire first
-	ctx1, err := pool.Acquire(ctx)
+	ctx1, err := pool.NewContextWithOpts(ctx, defaultContextOptions())
 	if err != nil {
 		t.Fatalf("Failed to acquire 1: %v", err)
 	}
 
 	// 2. Acquire second
-	ctx2, err := pool.Acquire(ctx)
+	ctx2, err := pool.NewContextWithOpts(ctx, defaultContextOptions())
 	if err != nil {
 		t.Fatalf("Failed to acquire 2: %v", err)
 	}
@@ -34,14 +34,14 @@ func TestBrowserPool_Concurrency(t *testing.T) {
 	// 3. Third acquire should timeout
 	timeoutCtx, timeoutCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer timeoutCancel()
-	_, err = pool.Acquire(timeoutCtx)
+	_, err = pool.NewContextWithOpts(timeoutCtx, defaultContextOptions())
 	if err == nil {
 		t.Error("Expected timeout for third acquire, but got context")
 	}
 
 	// 4. Release one and try again
 	pool.Release(ctx1)
-	ctx3, err := pool.Acquire(ctx)
+	ctx3, err := pool.NewContextWithOpts(ctx, defaultContextOptions())
 	if err != nil {
 		t.Fatalf("Failed to acquire after release: %v", err)
 	}
@@ -54,9 +54,8 @@ func TestBrowserPool_Concurrency(t *testing.T) {
 }
 
 // TestBrowserPool_NewContextWithOpts_ReleasesSlot guards against BUG-01: a
-// browser-pool slot acquired through NewContextWithOpts (the path taken for
-// requests with a custom proxy/User-Agent) must be returned by Release, the
-// same as slots acquired through Acquire. Before the fix, ScrapeChapter's
+// browser-pool slot acquired through NewContextWithOpts must be
+// returned by Release, whatever its options. Before the fix, ScrapeChapter's
 // cleanup closure called bCtx.Close() directly for these contexts instead of
 // going through Release, so the semaphore slot was never drained and the
 // pool exhausted permanently after poolSize such requests.
@@ -98,13 +97,13 @@ func TestBrowserPool_NewContextWithOpts_ReleasesSlot(t *testing.T) {
 		pool.Release(bCtx)
 	}
 
-	// If Release drained the semaphore correctly, Acquire must succeed
+	// If Release drained the semaphore correctly, a new context must open
 	// immediately instead of blocking until context cancellation.
 	acquireCtx, acquireCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer acquireCancel()
-	bCtx, err := pool.Acquire(acquireCtx)
+	bCtx, err := pool.NewContextWithOpts(acquireCtx, defaultContextOptions())
 	if err != nil {
-		t.Fatalf("Acquire after releasing custom contexts should not block/fail: %v", err)
+		t.Fatalf("a new context after releasing custom ones should not block/fail: %v", err)
 	}
 	pool.Release(bCtx)
 }

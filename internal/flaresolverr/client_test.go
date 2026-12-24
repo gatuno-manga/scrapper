@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"strings"
 	"testing"
@@ -28,12 +29,12 @@ const solvedResponse = `{
 
 func TestSolve_SendsRequestAndConvertsSolution(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		proxyURL string
-		proxy    any
+		name      string
+		siteProxy *url.URL
+		proxy     any
 	}{
-		{"with proxy", "http://proxy:8888", map[string]any{"url": "http://proxy:8888"}},
-		{"without proxy", "", nil},
+		{"with proxy", &url.URL{Scheme: "http", Host: "proxy:8888"}, map[string]any{"url": "http://proxy:8888"}},
+		{"without proxy", nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var method, path, contentType string
@@ -45,7 +46,7 @@ func TestSolve_SendsRequestAndConvertsSolution(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			got, err := NewClient(srv.URL+"/").Solve(context.Background(), "https://example.com/c1", tc.proxyURL)
+			got, err := NewClient(srv.URL+"/").Solve(context.Background(), "https://example.com/c1", tc.siteProxy)
 			if err != nil {
 				t.Fatalf("Solve failed: %v", err)
 			}
@@ -98,10 +99,28 @@ func TestSolve_UnusableAnswerIsAnError(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			_, err := NewClient(srv.URL).Solve(context.Background(), "https://example.com", "")
+			_, err := NewClient(srv.URL).Solve(context.Background(), "https://example.com", nil)
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Errorf("err = %v, want it to mention %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+// FlareSolverr may skip a proxy that needs credentials and connect directly,
+// which exposes the server's IP to the site.
+func TestSolve_RefusesProxyWithCredentials(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("FlareSolverr was called")
+	}))
+	defer srv.Close()
+	siteProxy := &url.URL{Scheme: "http", Host: "proxy:8888", User: url.UserPassword("user", "secret")}
+
+	_, err := NewClient(srv.URL).Solve(context.Background(), "https://example.com", siteProxy)
+	if err == nil {
+		t.Fatal("the proxy was accepted")
+	}
+	if strings.Contains(err.Error(), "secret") {
+		t.Errorf("the error leaks the proxy password: %v", err)
 	}
 }

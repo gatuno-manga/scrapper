@@ -14,17 +14,23 @@ import (
 
 const clearanceCookie = "cf_clearance"
 
-// newContext opens the browser context of a job and returns the config the job
-// must go on with. With UseFlareSolverr, the context gets the User-Agent of the
-// solution and the site's proxy, and the returned config carries the solution's
-// User-Agent and cookies, which preparePage injects before navigating. Without
-// the flag, or when FlareSolverr fails, the context is built from siteOpts (nil
-// means the pool's default context). The returned config has UseFlareSolverr set
-// only when FlareSolverr answered.
-func (s *Scraper) newContext(ctx context.Context, targetURL string, config models.WebsiteConfig, siteOpts *playwright.BrowserNewContextOptions, timings *PhaseTimings) (playwright.BrowserContext, models.WebsiteConfig, error) {
+// newContext opens the browser context of a job, with the site's proxy and
+// User-Agent, and returns the config the job must go on with. With
+// UseFlareSolverr, the returned config carries the solution's User-Agent and
+// cookies, which preparePage injects before navigating; when FlareSolverr
+// fails, the job goes on with the site's own.
+func (s *Scraper) newContext(ctx context.Context, targetURL string, config models.WebsiteConfig, timings *PhaseTimings) (playwright.BrowserContext, models.WebsiteConfig, error) {
+	// Failures are logged here because the covers and images handlers report a
+	// failed job as completed and log its error only at Debug.
+	proxy, err := parseProxyURL(config.ProxyURL)
+	if err != nil {
+		obs.From(ctx).Error("job stopped", "target_url", targetURL, "error", err)
+		return nil, config, err
+	}
+
 	if config.UseFlareSolverr {
 		start := time.Now()
-		solution, err := s.flareSolverr.Solve(ctx, targetURL, config.ProxyURL)
+		solution, err := s.flareSolverr.Solve(ctx, targetURL, proxy)
 		solveMs := time.Since(start).Milliseconds()
 		if timings != nil {
 			timings.SolveMs = solveMs
@@ -35,27 +41,34 @@ func (s *Scraper) newContext(ctx context.Context, targetURL string, config model
 		if err == nil {
 			obs.From(ctx).Info("flaresolverr solution obtained", "target_url", targetURL, "cookies", len(solution.Cookies), "duration_ms", solveMs)
 			config = withSolution(config, solution)
-			siteOpts = &playwright.BrowserNewContextOptions{
-				UserAgent: playwright.String(solution.UserAgent),
-				Viewport:  &playwright.Size{Width: 1920, Height: 1080},
-			}
-			if config.ProxyURL != "" {
-				siteOpts.Proxy = &playwright.Proxy{Server: config.ProxyURL}
-			}
 		} else {
 			obs.From(ctx).Warn("flaresolverr failed, continuing without it", "target_url", targetURL, "duration_ms", solveMs, "error", err)
-			config.UseFlareSolverr = false
 		}
 	}
 
-	var bCtx playwright.BrowserContext
-	var err error
-	if siteOpts != nil {
-		bCtx, err = s.pool.NewContextWithOpts(ctx, *siteOpts)
-	} else {
-		bCtx, err = s.pool.Acquire(ctx)
+	opts := defaultContextOptions()
+	if ua := userAgent(config.Headers); ua != "" {
+		opts.UserAgent = playwright.String(ua)
+	}
+	if proxy != nil {
+		opts.Proxy = playwrightProxy(proxy)
+	}
+	bCtx, err := s.pool.NewContextWithOpts(ctx, opts)
+	if err != nil && ctx.Err() == nil {
+		obs.From(ctx).Error("job stopped", "target_url", targetURL, "error", err)
 	}
 	return bCtx, config, err
+}
+
+// userAgent returns the User-Agent among the site's headers, whose names come
+// in any case.
+func userAgent(headers map[string]string) string {
+	for k, v := range headers {
+		if strings.EqualFold(k, "User-Agent") {
+			return v
+		}
+	}
+	return ""
 }
 
 // overrideUserAgent sets the User-Agent through a CDP session of its own.
