@@ -23,6 +23,9 @@ jobs:
 
   build-and-publish:
     needs: ci
+    permissions:
+      contents: read
+      packages: write
     if: |
       github.event_name == 'push' &&
       (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
