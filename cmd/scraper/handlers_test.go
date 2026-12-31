@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -353,4 +354,32 @@ func TestHandleImagesRequests_UnreadableWebsiteIsAnError(t *testing.T) {
 	producer := runImageHandler(t, handleImagesRequests, &fakeScraper{}, `{"websiteId":"site","imageUrls":["a"]}`)
 
 	assertTopics(t, producer, "dlq")
+}
+
+// The API uses source to choose between the chapter and the comment tables.
+func TestHandleImagesRequests_EchoesSourceAndFormat(t *testing.T) {
+	tests := []struct {
+		name, fields, wantSource, wantFormat string
+	}{
+		{"comment", `"source":"COMMENT","format":"HTML",`, "COMMENT", "HTML"},
+		{"chapter", `"source":"CHAPTER","format":"MARKDOWN",`, "CHAPTER", "MARKDOWN"},
+		{"absent source", "", "CHAPTER", ""},
+	}
+	path := regexp.MustCompile(`^processing/[0-9a-f]{2}/[0-9a-f-]{36}\.jpg$`)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			payload := `{"jobId":"job","entityId":"entity",` + tt.fields + `"imageUrls":["https://site/a.png"],"uploadTarget":{"bucket":"processing"}}`
+
+			producer := runImageHandler(t, handleImagesRequests, &fakeScraper{outcomes: []error{nil}}, payload)
+
+			got := producer.last().message.(models.ScrapingImagesCompleted)
+			if got.Source != tt.wantSource || got.Format != tt.wantFormat || got.EntityID != "entity" {
+				t.Errorf("event = %+v", got)
+			}
+			if stored := got.URLMap["https://site/a.png"]; !path.MatchString(stored) {
+				t.Errorf("stored path = %q", stored)
+			}
+		})
+	}
 }

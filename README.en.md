@@ -210,6 +210,7 @@ Failure events carry the reason in `error` and the detail in `message`:
 | `scraping.covers.failed` | `CONFIG_UNAVAILABLE` | The website configuration could not be read. The request also goes to the DLQ. |
 
 - **Unregistered website:** cover and standalone image requests with neither `websiteId` nor `websiteConfig` run with an empty configuration. The other requests go to the DLQ.
+- **Standalone images:** `scraping.images.completed` repeats the `source` and `format` of the request. Without `source`, it is `CHAPTER`.
 
 # 🤝 Contributors
 

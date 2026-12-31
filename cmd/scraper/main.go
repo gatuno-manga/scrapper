@@ -840,12 +840,17 @@ func handleImagesRequests(ctx context.Context, consumer kafka.MessageConsumer, p
 				r.Data = nil
 			}
 
+			source := req.Source
+			if source == "" {
+				source = "CHAPTER"
+			}
+
 			// Emit final completion event for Images batch
 			publishKeyedOrLog(jobCtx, producer, cfg.TopicImagesCompleted, req.JobID, models.ScrapingImagesCompleted{
 				JobID:        req.JobID,
 				EntityID:     req.EntityID,
-				Source:       "CHAPTER",
-				Format:       "images",
+				Source:       source,
+				Format:       req.Format,
 				URLMap:       urlMap,
 			})
 

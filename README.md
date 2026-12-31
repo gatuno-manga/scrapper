@@ -210,6 +210,7 @@ Os eventos de falha trazem o motivo em `error` e o detalhe em `message`:
 | `scraping.covers.failed` | `CONFIG_UNAVAILABLE` | A configuração do site não pôde ser lida. O pedido também vai para a DLQ. |
 
 - **Site não cadastrado:** pedidos de capas e de imagens avulsas sem `websiteId` nem `websiteConfig` rodam com uma configuração vazia. Os demais pedidos vão para a DLQ.
+- **Imagens avulsas:** `scraping.images.completed` repete o `source` e o `format` do pedido. Sem `source`, vale `CHAPTER`.
 
 # 🤝 Contribuidores
 

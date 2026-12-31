@@ -237,6 +237,8 @@ type ScrapingCoversFailed struct {
 type ScrapingImagesRequest struct {
 	JobID        string       `json:"jobId"`
 	EntityID     string       `json:"entityId"`
+	Source       string       `json:"source"`
+	Format       string       `json:"format"`
 	WebsiteID    string         `json:"websiteId"`
 	WebsiteConfig *WebsiteConfig `json:"websiteConfig,omitempty"`
 	UploadTarget UploadTarget   `json:"uploadTarget"`
