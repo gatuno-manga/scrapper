@@ -443,12 +443,13 @@ func (s *Scraper) scrapeBookPageOnce(ctx context.Context, in bookScrapeInput) (m
 	}
 
 	res, err := page.Evaluate(in.Script)
+	// Before err: a script that gets the challenge instead of its JSON throws.
+	if s.clearanceRefused(bCtx) {
+		return models.ScrapingBookCompleted{}, errClearanceRefused
+	}
 	if err != nil {
 		obs.From(ctx).Error("script evaluation failed", "target_url", in.TargetURL, "error", err)
 		return models.ScrapingBookCompleted{}, err
-	}
-	if s.clearanceRefused(bCtx) {
-		return models.ScrapingBookCompleted{}, errClearanceRefused
 	}
 
 	data, err := json.Marshal(res)

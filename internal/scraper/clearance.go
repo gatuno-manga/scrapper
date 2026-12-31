@@ -40,18 +40,23 @@ func (s *Scraper) newContext(ctx context.Context, targetURL string, config model
 	if config.UseFlareSolverr {
 		start := time.Now()
 		held, reused, err := s.solve(ctx, targetURL, proxy)
+		retry := ctx.Value(clearanceRetryKey{}) != nil
+		if err == nil && reused && retry {
+			// What made the site refuse the last one may have ended this one too.
+			s.clearances.drop(newClearanceKey(targetURL, proxy), held)
+			held, reused, err = s.solve(ctx, targetURL, proxy)
+		}
 		if timings != nil {
 			timings.SolveMs += time.Since(start).Milliseconds()
 		}
 		if ctx.Err() != nil {
 			return nil, config, ctx.Err()
 		}
-		retry := ctx.Value(clearanceRetryKey{}) != nil
 		if err != nil && retry {
 			return nil, config, fmt.Errorf("%w, and there is no new one: %w", errClearanceRefused, err)
 		}
 		if err == nil {
-			job = &clearanceJob{targetURL: targetURL, proxy: proxy, site: config, held: held, reused: reused && !retry}
+			job = &clearanceJob{targetURL: targetURL, proxy: proxy, site: config, held: held, reused: reused}
 			config = withSolution(config, held.solution)
 			job.headers = config.Headers
 		}
@@ -175,9 +180,8 @@ func (s *Scraper) clearanceRefused(bCtx playwright.BrowserContext) bool {
 type clearanceRetryKey struct{}
 
 // withClearanceRetry is for the second run of a job that ended with
-// errClearanceRefused. Whatever clearance it gets is newer than the refused one,
-// so it counts as solved for the job. Without one the job fails, because the
-// site is known to refuse it.
+// errClearanceRefused. It takes no clearance solved before the refusal, and
+// without a new one it fails, because the site is known to refuse the job.
 func withClearanceRetry(ctx context.Context) context.Context {
 	return context.WithValue(ctx, clearanceRetryKey{}, true)
 }

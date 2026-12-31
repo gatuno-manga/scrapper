@@ -572,3 +572,93 @@ func TestClearance_RefusedAfterTheNavigationIsNotACompleteChapter(t *testing.T) 
 		})
 	}
 }
+
+// protectedAPI is a site whose document always loads, while its API refuses the
+// clearances before the oldest valid one.
+type protectedAPI struct {
+	*httptest.Server
+	solves, oldestValid atomic.Int64
+	onRequest           func(clearance int64)
+}
+
+func newProtectedAPI(t *testing.T) *protectedAPI {
+	site := &protectedAPI{}
+	site.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var clearance int64
+		if cookie, err := r.Cookie("cf_clearance"); err == nil {
+			fmt.Sscanf(cookie.Value, "token-%d", &clearance)
+		}
+		switch {
+		case r.URL.Path == "/v1":
+			fmt.Fprintf(w, `{"status":"ok","solution":{"userAgent":"agent","cookies":[{"name":"cf_clearance","value":"token-%d","domain":"127.0.0.1","path":"/"}]}}`, site.solves.Add(1))
+		case strings.HasSuffix(r.URL.Path, ".jpg"):
+			w.Header().Set("Content-Type", "image/jpeg")
+			fmt.Fprint(w, "image")
+		case r.URL.Path == "/more":
+			if site.onRequest != nil {
+				site.onRequest(clearance)
+			}
+			if clearance < site.oldestValid.Load() {
+				w.Header().Set("Cf-Mitigated", "challenge")
+				w.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(w, "<title>Just a moment...</title>")
+				return
+			}
+			fmt.Fprint(w, `["/3.jpg","/4.jpg"]`)
+		default:
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, `<img src="/1.jpg"><img src="/2.jpg"><div style="height:3000px"></div><script>
+				addEventListener('scroll', async () => {
+					const r = await fetch('/more');
+					for (const src of r.ok ? await r.json() : []) document.body.append(Object.assign(new Image(), { src }));
+				}, {once: true});
+			</script>`)
+		}
+	}))
+	t.Cleanup(site.Close)
+	return site
+}
+
+// While the job runs, another one caches a clearance that the site then refuses
+// as well. Taking it as good would publish half of the chapter.
+func TestClearance_SecondRunDoesNotTrustAnOlderClearance(t *testing.T) {
+	pool := newBrowserPoolOrSkip(t)
+	site := newProtectedAPI(t)
+	engine := newTestEngine(pool, site.URL)
+	holdClearance(t, engine, site.URL)
+	site.oldestValid.Store(3)
+	var once sync.Once
+	site.onRequest = func(int64) {
+		once.Do(func() {
+			held, _, _ := engine.solve(context.Background(), site.URL, nil)
+			engine.clearances.drop(newClearanceKey(site.URL, nil), held)
+			engine.solve(context.Background(), site.URL, nil)
+		})
+	}
+
+	ctx, _ := jobContext(t)
+	_, urls, results, cleanup, err := engine.ScrapeChapter(ctx, models.ScrapingChapterRequest{TargetURL: site.URL}, models.WebsiteConfig{UseFlareSolverr: true, Selector: "img"}, nil)
+	if err != nil {
+		t.Fatalf("ScrapeChapter: %v", err)
+	}
+	if err := drain(results, cleanup); err != nil || len(urls) != 4 {
+		t.Errorf("got %d of 4 pages, download error %v", len(urls), err)
+	}
+}
+
+func TestClearance_BookScriptThatThrowsOnTheChallengeRunsAgain(t *testing.T) {
+	pool := newBrowserPoolOrSkip(t)
+	site := newProtectedAPI(t)
+	engine := newTestEngine(pool, site.URL)
+	holdClearance(t, engine, site.URL)
+	site.oldestValid.Store(2)
+
+	ctx, _ := jobContext(t)
+	_, err := engine.ScrapeNewBook(ctx, models.ScrapingNewBookRequest{
+		TargetURL: site.URL,
+		Script:    `async () => { await (await fetch('/more')).json(); return {title: 'x', chapters: []}; }`,
+	}, models.WebsiteConfig{UseFlareSolverr: true})
+	if err != nil {
+		t.Errorf("ScrapeNewBook: %v", err)
+	}
+}

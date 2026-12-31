@@ -187,3 +187,27 @@ func TestScraper_CanceledChapterReleasesItsSlotAtOnce(t *testing.T) {
 		t.Error("the slot is still taken 3s after the cancellation")
 	}
 }
+
+func TestScraper_CancellationEndsTheWaitOfCloudflareBypass(t *testing.T) {
+	pool := newBrowserPoolOrSkip(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var canceledAt time.Time
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<img src="data:,">`)
+		time.AfterFunc(500*time.Millisecond, func() {
+			canceledAt = time.Now()
+			cancel()
+		})
+	}))
+	defer ts.Close()
+
+	_, _, _, _, err := newTestEngine(pool, "").ScrapeChapter(ctx, models.ScrapingChapterRequest{TargetURL: ts.URL}, models.WebsiteConfig{CloudflareBypass: true, Selector: "img"}, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want the cancellation", err)
+	}
+	if d := time.Since(canceledAt); d > 2*time.Second {
+		t.Errorf("the chapter ended %v after the cancellation", d)
+	}
+}

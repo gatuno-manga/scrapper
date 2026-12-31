@@ -203,7 +203,7 @@ go tool pprof -http=:8080 http://localhost:6060/debug/pprof/heap
 | `CHAPTER_WORKERS` | Chapters processed at once. The browser context is released before the uploads end, so a value slightly above `BROWSER_POOL_SIZE` still helps; far above it, the chapters just wait for a context. The images of each chapter stay in memory until they are uploaded. Minimum `1`. | `4` |
 | `CACHE_MAX_SIZE_MB` | Size limit of the intercepted image cache, in MB. Minimum `1`. | `100` |
 | `UPLOAD_CONCURRENCY` | Simultaneous uploads to the storage in each chapter, covers, or images job. Minimum `1`. | `4` |
-| `FLARESOLVERR_URL` | FlareSolverr address, used for sites with `useFlareSolverr`. If it fails, the job goes on without it and logs a warning. The same goes for sites whose `proxyUrl` has a username and password: FlareSolverr sometimes skips such a proxy and reaches the site directly. | `http://localhost:8191` |
+| `FLARESOLVERR_URL` | FlareSolverr address, used for sites with `useFlareSolverr`. If it fails, the job goes on without it and logs a warning, unless the website has just refused the cached clearance: then the job fails. A job also goes on without it for sites whose `proxyUrl` has a username and password: FlareSolverr sometimes skips such a proxy and reaches the site directly. | `http://localhost:8191` |
 | `PLAYWRIGHT_DRIVER_PATH` | Directory of an already downloaded Playwright driver, so it is not downloaded again. The production image sets it. | - |
 | `LOG_LEVEL` | Log level: `debug`, `info`, `warn` or `error`. | `info` |
 | `LOG_FORMAT` | Log format: `json` or `text`. | `json` |
