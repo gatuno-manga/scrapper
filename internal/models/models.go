@@ -34,6 +34,12 @@ type WebsiteConfig struct {
 	BlacklistTerms               []string               `json:"blacklistTerms"`
 	WhitelistTerms               []string               `json:"whitelistTerms"`
 	Headers                      map[string]string      `json:"headers"`
+
+	// These tune the image downloads. Absent or out of range, the defaults apply.
+	RateLimitPerSecond     float64 `json:"rateLimitPerSecond"`
+	RateLimitBurst         int     `json:"rateLimitBurst"`
+	DownloadJitterMs       *int    `json:"downloadJitterMs"` // Longest random delay before each image; 0 means none
+	UseDirectImageDownload bool    `json:"useDirectImageDownload"`
 }
 
 type Cookie struct {

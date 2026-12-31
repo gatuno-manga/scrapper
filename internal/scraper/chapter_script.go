@@ -13,7 +13,7 @@ import (
 // runChapterScript returns the image URLs that the site's ChapterExtractScript
 // gets from its API, in reading order, without loading the site's frontend.
 func (s *Scraper) runChapterScript(ctx context.Context, page playwright.Page, bCtx playwright.BrowserContext, config models.WebsiteConfig, targetURL string) ([]string, error) {
-	if err := s.limiter.Wait(ctx, extractDomain(targetURL)); err != nil {
+	if err := s.limiter.Wait(ctx, extractDomain(targetURL), rateLimit(config)); err != nil {
 		return nil, err
 	}
 

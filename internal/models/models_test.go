@@ -43,3 +43,20 @@ func TestScrapingBookCompleted_KeepsSensitiveContent(t *testing.T) {
 		t.Errorf("sensitiveContent = %s, want %s", got, want)
 	}
 }
+
+// Absent must keep the default jitter, while 0 turns it off.
+func TestWebsiteConfig_TellsNoJitterFromAbsent(t *testing.T) {
+	var absent, none WebsiteConfig
+	if err := json.Unmarshal([]byte(`{"downloadJitterMs":null}`), &absent); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(`{"downloadJitterMs":0}`), &none); err != nil {
+		t.Fatal(err)
+	}
+	if absent.DownloadJitterMs != nil {
+		t.Errorf("null = %v, want nil", *absent.DownloadJitterMs)
+	}
+	if none.DownloadJitterMs == nil || *none.DownloadJitterMs != 0 {
+		t.Errorf("0 = %v, want 0", none.DownloadJitterMs)
+	}
+}

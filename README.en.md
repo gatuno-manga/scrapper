@@ -147,6 +147,19 @@ async ({ targetUrl }) => {
 
 To try it without the rest of the system, use the CLI's `json` mode with the script in `websiteConfig.chapterExtractScript`.
 
+# 🖼️ Image Downloads
+
+Each website can tune the download of its images with these optional configuration fields. Without them, or with a value out of range, the default applies:
+
+| Field | Description | Default |
+| :--- | :--- | :--- |
+| `rateLimitPerSecond` | Images per second on each domain, across all instances. Greater than `0`. | `3` |
+| `rateLimitBurst` | Images that can go out at once before that rate applies. Greater than `0`. | `5` |
+| `downloadJitterMs` | Longest random delay before each image, in ms; `0` removes the delay. | between 200 and 700 ms |
+| `useDirectImageDownload` | Downloads the images straight from Go, with the website's headers, cookies and proxy, without going through Playwright. On the first failure, the rest of the chapter goes back to Playwright. Ignored with `useFlareSolverr` or `cloudflareBypass`. | `false` |
+
+Each chapter downloads up to 5 images at a time. Two websites with different limits on the same domain do not share the limit: their rates add up.
+
 # 🩺 Health, Metrics and Profiling
 
 The service always starts an ops HTTP server next to the Kafka consumers, on `OPS_ADDR` (`:6060` by default):
