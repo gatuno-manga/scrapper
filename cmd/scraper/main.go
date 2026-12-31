@@ -150,11 +150,23 @@ func publishOrLog(ctx context.Context, producer kafka.Publisher, topic string, m
 
 // publishKeyedOrLog is publishOrLog with an explicit partition key. Use it
 // for events scoped to the same entity (chapter/book/job) so they land on
-// the same partition and downstream consumers observe them in order.
-func publishKeyedOrLog(ctx context.Context, producer kafka.Publisher, topic, key string, msg interface{}) {
+// the same partition and downstream consumers observe them in order. It reports
+// whether the event was published.
+func publishKeyedOrLog(ctx context.Context, producer kafka.Publisher, topic, key string, msg interface{}) bool {
 	if err := producer.PublishKeyed(ctx, topic, key, msg); err != nil {
 		metrics.KafkaPublishFailuresTotal.WithLabelValues(topic).Inc()
 		obs.From(ctx).Error("failed to publish", "topic", topic, "error", err)
+		return false
+	}
+	return true
+}
+
+// releaseChapterRequest deletes the key with which the API marks a chapter that
+// waits for an answer. The API does it when the answer arrives; without one, it
+// would wait days before asking for the chapter again.
+func releaseChapterRequest(ctx context.Context, rdb *redis.Client, chapterID string) {
+	if err := rdb.Del(ctx, "lock:scraping:chapter:"+chapterID).Err(); err != nil {
+		obs.From(ctx).Error("failed to release chapter request", "error", err)
 	}
 }
 
@@ -302,11 +314,18 @@ func handleChapterRequests(ctx context.Context, consumer kafka.MessageConsumer, 
 
 			obs.From(jobCtx).Info("processing chapter request")
 
+			answered := false
+			defer func() {
+				if !answered {
+					releaseChapterRequest(jobCtx, rdb, req.ChapterID)
+				}
+			}()
+
 			jobStart := time.Now()
 			failChapter := func(errorCode, message string) {
 				metrics.JobsTotal.WithLabelValues(cfg.TopicChapterRequested, "failed").Inc()
 				metrics.JobDurationSeconds.WithLabelValues(cfg.TopicChapterRequested).Observe(time.Since(jobStart).Seconds())
-				publishKeyedOrLog(jobCtx, producer, cfg.TopicChapterFailed, req.ChapterID, models.ScrapingChapterFailed{
+				answered = publishKeyedOrLog(jobCtx, producer, cfg.TopicChapterFailed, req.ChapterID, models.ScrapingChapterFailed{
 					JobID:     req.JobID,
 					ChapterID: req.ChapterID,
 					Error:     errorCode,
@@ -438,7 +457,7 @@ func handleChapterRequests(ctx context.Context, consumer kafka.MessageConsumer, 
 			} else {
 				metrics.JobsTotal.WithLabelValues(cfg.TopicChapterRequested, "ok").Inc()
 				metrics.JobDurationSeconds.WithLabelValues(cfg.TopicChapterRequested).Observe(time.Since(jobStart).Seconds())
-				publishKeyedOrLog(jobCtx, producer, cfg.TopicChapterCompleted, req.ChapterID, models.ScrapingChapterCompleted{
+				answered = publishKeyedOrLog(jobCtx, producer, cfg.TopicChapterCompleted, req.ChapterID, models.ScrapingChapterCompleted{
 					JobID:        req.JobID,
 					ChapterID:    req.ChapterID,
 					ScrapedTitle: title,

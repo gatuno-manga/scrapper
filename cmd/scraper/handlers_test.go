@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gatuno/scraper/internal/config"
 	"github.com/gatuno/scraper/internal/kafka"
 	"github.com/gatuno/scraper/internal/metrics"
@@ -260,6 +261,53 @@ func TestHandleChapterRequests_OnlyCompletesWithEveryImage(t *testing.T) {
 				if got := jobCount("chapter.requested", outcome); got != want {
 					t.Errorf("jobs %s = %s, want %s", outcome, got, want)
 				}
+			}
+		})
+	}
+}
+
+// failingPublisher loses every event, as when Kafka is down.
+type failingPublisher struct{ fakePublisher }
+
+func (p *failingPublisher) PublishKeyed(context.Context, string, string, interface{}) error {
+	return errors.New("broker down")
+}
+
+// The API does not ask again for a chapter while its key exists. It deletes the
+// key when the answer arrives, so without an answer the scraper has to.
+func TestHandleChapterRequests_ReleasesOnlyUnansweredRequests(t *testing.T) {
+	const key = "lock:scraping:chapter:chapter"
+	const withConfig = `{"chapterId":"chapter","websiteConfig":{},"uploadTarget":{"bucket":"processing"}}`
+	const withoutConfig = `{"chapterId":"chapter","websiteId":"unknown"}`
+	tests := []struct {
+		name        string
+		payload     string
+		producer    kafka.Publisher
+		outcomes    []error
+		wantPending bool
+	}{
+		{"completed", withConfig, &fakePublisher{}, []error{nil}, true},
+		{"failed", withConfig, &fakePublisher{}, []error{errDownload}, true},
+		{"answer lost", withConfig, &failingPublisher{}, []error{nil}, false},
+		{"website config missing", withoutConfig, &fakePublisher{}, nil, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := miniredis.RunT(t)
+			if err := server.Set(key, "job"); err != nil {
+				t.Fatal(err)
+			}
+			rdb := redis.NewClient(&redis.Options{Addr: server.Addr()})
+			t.Cleanup(func() { rdb.Close() })
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			consumer := &fakeConsumer{messages: []kafka.Message{{Value: []byte(tt.payload)}}, cancel: cancel}
+
+			handleChapterRequests(ctx, consumer, tt.producer, &fakeScraper{outcomes: tt.outcomes}, newTestStorage(t), rdb, testConfig)
+
+			if got := server.Exists(key); got != tt.wantPending {
+				t.Errorf("request pending = %t, want %t", got, tt.wantPending)
 			}
 		})
 	}
