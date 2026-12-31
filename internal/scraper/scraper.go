@@ -3,6 +3,7 @@ package scraper
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -106,31 +107,48 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 		return "", nil, nil, func() {}, err
 	}
 
-	bCtx, config, err := s.newContext(ctx, req.TargetURL, config, timings)
+	title, imageUrls, results, cleanup, err := s.scrapeChapterPage(ctx, req, config, timings, releaseSem)
+	if errors.Is(err, errClearanceRefused) {
+		if err = s.solveAgain(ctx, req.TargetURL, config); err == nil {
+			title, imageUrls, results, cleanup, err = s.scrapeChapterPage(ctx, req, config, timings, releaseSem)
+		}
+	}
 	if err != nil {
 		releaseSem()
 		return "", nil, nil, func() {}, err
 	}
+	return title, imageUrls, results, cleanup, nil
+}
 
-	cleanup := func() {
-		s.pool.Release(bCtx)
-		releaseSem()
+// scrapeChapterPage does the part of ScrapeChapter that needs a browser. It
+// leaves the domain slot to the caller when it fails, and otherwise releases it
+// with the returned cleanup.
+func (s *Scraper) scrapeChapterPage(ctx context.Context, req models.ScrapingChapterRequest, config models.WebsiteConfig, timings *PhaseTimings, releaseSem func()) (string, []string, <-chan ImageResult, func(), error) {
+	bCtx, config, err := s.newContext(ctx, req.TargetURL, config, timings)
+	if err != nil {
+		return "", nil, nil, nil, err
 	}
 
 	page, err := bCtx.NewPage()
 	if err != nil {
-		cleanup()
-		return "", nil, nil, func() {}, err
+		s.pool.Release(bCtx)
+		return "", nil, nil, nil, err
 	}
 
 	pageWork := s.limitPageWork(ctx, bCtx, req.TargetURL)
+	// Playwright's calls ignore ctx, and a canceled job has little time left to
+	// give its slots back.
+	stopWatching := context.AfterFunc(ctx, func() { bCtx.Close() })
 
-	// Wrap cleanup to close page as well
-	origCleanup := cleanup
-	cleanup = sync.OnceFunc(func() {
+	closePage := sync.OnceFunc(func() {
+		stopWatching()
 		pageWork.Stop()
 		page.Close()
-		origCleanup()
+		s.pool.Release(bCtx)
+	})
+	cleanup := sync.OnceFunc(func() {
+		closePage()
+		releaseSem()
 	})
 
 	if config.ChapterExtractScript != "" {
@@ -140,8 +158,12 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 			timings.ExtractMs = time.Since(extractStart).Milliseconds()
 		}
 		if err != nil {
-			cleanup()
-			return "", nil, nil, func() {}, err
+			closePage()
+			return "", nil, nil, nil, err
+		}
+		if s.clearanceRefused(bCtx) {
+			closePage()
+			return "", nil, nil, nil, errClearanceRefused
 		}
 		pageWork.Stop()
 		return "", imageUrls, cleanupWhenDone(s.ScrapeBatchImages(ctx, page, config, imageUrls, nil), cleanup), cleanup, nil
@@ -157,14 +179,14 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 		timings.PrepareMs = time.Since(prepareStart).Milliseconds() - timings.NavMs
 	}
 	if err != nil {
-		cleanup()
-		return "", nil, nil, func() {}, err
+		closePage()
+		return "", nil, nil, nil, err
 	}
 
 	if config.UseScreenshotMode {
 		if err := applyViewport(page); err != nil {
-			cleanup()
-			return "", nil, nil, func() {}, err
+			closePage()
+			return "", nil, nil, nil, err
 		}
 		// Drawing on a canvas changes nothing in the DOM, and a page captured
 		// too early is blank.
@@ -189,8 +211,8 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 	}
 
 	if imagesSelector == "" {
-		cleanup()
-		return "", nil, nil, func() {}, fmt.Errorf("images selector is empty (not found in website config or chapter request)")
+		closePage()
+		return "", nil, nil, nil, fmt.Errorf("images selector is empty (not found in website config or chapter request)")
 	}
 
 	scrollStart := time.Now()
@@ -210,10 +232,14 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 	imageLocators := page.Locator(imagesSelector)
 	count, err := imageLocators.Count()
 	if err != nil {
-		cleanup()
-		return "", nil, nil, func() {}, err
+		closePage()
+		return "", nil, nil, nil, err
 	}
 	obs.From(ctx).Info("found images via selectors", "count", count)
+	if s.clearanceRefused(bCtx) {
+		closePage()
+		return "", nil, nil, nil, errClearanceRefused
+	}
 
 	if config.UseScreenshotMode {
 		// The chapter handler indexes the URLs by ImageResult.Index, so there
@@ -252,8 +278,8 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 			return '';
 		})`)
 	if err != nil {
-		cleanup()
-		return "", nil, nil, func() {}, err
+		closePage()
+		return "", nil, nil, nil, err
 	}
 	srcList, _ := srcs.([]interface{})
 	imageUrls := make([]string, 0, len(srcList))
@@ -415,6 +441,9 @@ func (s *Scraper) scrapeBookPage(ctx context.Context, in bookScrapeInput) (model
 	if err != nil {
 		obs.From(ctx).Error("script evaluation failed", "target_url", in.TargetURL, "error", err)
 		return models.ScrapingBookCompleted{}, err
+	}
+	if s.clearanceRefused(bCtx) {
+		return models.ScrapingBookCompleted{}, errClearanceRefused
 	}
 
 	data, err := json.Marshal(res)

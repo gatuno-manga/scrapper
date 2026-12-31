@@ -2,6 +2,7 @@ package scraper
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -16,6 +17,10 @@ import (
 )
 
 const clearanceCookie = flaresolverr.ClearanceCookie
+
+// errClearanceRefused means that the page may be missing what Cloudflare
+// refused to serve, even if it shows something.
+var errClearanceRefused = errors.New("cloudflare refused the cached clearance while the page was in use")
 
 // newContext opens the browser context of a job, with the site's proxy and
 // User-Agent, and returns the config the job must go on with. With
@@ -42,7 +47,7 @@ func (s *Scraper) newContext(ctx context.Context, targetURL string, config model
 			return nil, config, ctx.Err()
 		}
 		if err == nil {
-			job = &clearanceJob{targetURL: targetURL, proxy: proxy, site: config, held: held, reused: reused}
+			job = &clearanceJob{targetURL: targetURL, proxy: proxy, site: config, held: held, reused: reused, cached: reused}
 			config = withSolution(config, held.solution)
 			job.headers = config.Headers
 		}
@@ -103,6 +108,7 @@ type clearanceJob struct {
 	mu         sync.Mutex
 	held       *clearance
 	reused     bool
+	cached     bool // like reused, but stays set after a renewal
 	challenged bool
 }
 
@@ -147,6 +153,33 @@ func clearanceCovers(solution flaresolverr.Solution, responseURL string) bool {
 		}
 	}
 	return true
+}
+
+// clearanceRefused reports whether the site challenged a job whose clearance
+// came from the cache, and that was not renewed since. One solved for the job
+// itself does not count: some sites always challenge a part of the page.
+func (s *Scraper) clearanceRefused(bCtx playwright.BrowserContext) bool {
+	value, ok := s.clearances.jobs.Load(bCtx)
+	if !ok {
+		return false
+	}
+	job := value.(*clearanceJob)
+	job.mu.Lock()
+	defer job.mu.Unlock()
+	return job.challenged && job.cached
+}
+
+// solveAgain fails when there is no new clearance. Unlike a site that may not
+// be challenging, this one is known to refuse a job without it.
+func (s *Scraper) solveAgain(ctx context.Context, targetURL string, config models.WebsiteConfig) error {
+	proxy, err := parseProxyURL(config.ProxyURL)
+	if err == nil {
+		_, _, err = s.solve(ctx, targetURL, proxy)
+	}
+	if err != nil {
+		return fmt.Errorf("%w, and there is no new one: %w", errClearanceRefused, err)
+	}
+	return nil
 }
 
 // renewClearance puts a new clearance in the page's context when the site

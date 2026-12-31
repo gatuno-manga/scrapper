@@ -154,3 +154,36 @@ func TestScraper_FreesTheBrowserBeforeTheResultsAreRead(t *testing.T) {
 		})
 	}
 }
+
+// The process exits soon after it cancels a job, and a slot that is not released
+// by then stays taken in Redis for minutes.
+func TestScraper_CanceledChapterReleasesItsSlotAtOnce(t *testing.T) {
+	pool := newBrowserPoolOrSkip(t)
+	downloading := make(chan struct{}, 10)
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		downloading <- struct{}{}
+		<-release
+	}))
+	defer ts.Close()
+	defer close(release)
+	engine := newTestEngine(pool, "")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	released := make(chan struct{})
+	config := models.WebsiteConfig{ChapterExtractScript: fmt.Sprintf(`() => ['%s/1.jpg']`, ts.URL)}
+
+	_, _, _, cleanup, err := engine.ScrapeChapter(WithDomainSlot(ctx, func() { close(released) }), models.ScrapingChapterRequest{TargetURL: ts.URL}, config, nil)
+	if err != nil {
+		t.Fatalf("ScrapeChapter: %v", err)
+	}
+	defer cleanup()
+	<-downloading
+	cancel()
+
+	select {
+	case <-released:
+	case <-time.After(3 * time.Second):
+		t.Error("the slot is still taken 3s after the cancellation")
+	}
+}

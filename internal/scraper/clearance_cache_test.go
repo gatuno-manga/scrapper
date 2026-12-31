@@ -428,3 +428,81 @@ func TestClearance_ClosedContextIsForgotten(t *testing.T) {
 		}
 	}
 }
+
+// The document loads, but Cloudflare refuses the request for the other pages.
+// What is on the page looks like a complete chapter, and would replace the good
+// pages that the API has.
+func TestClearance_RefusedAfterTheNavigationIsNotACompleteChapter(t *testing.T) {
+	pool := newBrowserPoolOrSkip(t)
+	const script = `async () => { const r = await fetch('/more'); return ['1.jpg', '2.jpg', ...(r.ok ? await r.json() : [])].map(p => new URL(p, location.href).href); }`
+
+	for _, tc := range []struct {
+		name        string
+		config      models.WebsiteConfig
+		solverFails bool
+	}{
+		{"selector", models.WebsiteConfig{Selector: "img"}, false},
+		{"selector, solver down", models.WebsiteConfig{Selector: "img"}, true},
+		{"chapter script", models.WebsiteConfig{ChapterExtractScript: script}, false},
+		{"chapter script, solver down", models.WebsiteConfig{ChapterExtractScript: script}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var solves atomic.Int64
+			var revoked atomic.Bool
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				cookie, _ := r.Cookie("cf_clearance")
+				switch {
+				case r.URL.Path == "/v1":
+					n := solves.Add(1)
+					if n > 1 && tc.solverFails {
+						fmt.Fprint(w, `{"status":"error"}`)
+						return
+					}
+					fmt.Fprintf(w, `{"status":"ok","solution":{"userAgent":"agent","cookies":[{"name":"cf_clearance","value":"token-%d","domain":"127.0.0.1","path":"/"}]}}`, n)
+				case strings.HasSuffix(r.URL.Path, ".jpg"):
+					w.Header().Set("Content-Type", "image/jpeg")
+					fmt.Fprint(w, "image")
+				case r.URL.Path == "/more":
+					if cookie == nil || revoked.Load() && cookie.Value == "token-1" {
+						w.Header().Set("Cf-Mitigated", "challenge")
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+					fmt.Fprint(w, `["/3.jpg","/4.jpg"]`)
+				default:
+					w.Header().Set("Content-Type", "text/html")
+					fmt.Fprint(w, `<img src="/1.jpg"><img src="/2.jpg"><script>
+						fetch('/more').then(r => r.ok ? r.json() : []).then(urls => {
+							for (const url of urls) document.body.append(Object.assign(new Image(), { src: url }));
+						});
+					</script>`)
+				}
+			}))
+			defer ts.Close()
+			engine := newTestEngine(pool, ts.URL)
+			holdClearance(t, engine, ts.URL)
+			revoked.Store(true)
+
+			config := tc.config
+			config.UseFlareSolverr = true
+			ctx, _ := jobContext(t)
+			_, urls, results, cleanup, err := engine.ScrapeChapter(ctx, models.ScrapingChapterRequest{TargetURL: ts.URL}, config, nil)
+			if tc.solverFails {
+				if err == nil {
+					drain(results, cleanup)
+					t.Fatalf("got %d of 4 pages as a chapter", len(urls))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ScrapeChapter: %v", err)
+			}
+			if err := drain(results, cleanup); err != nil || len(urls) != 4 {
+				t.Errorf("got %d of 4 pages, download error %v", len(urls), err)
+			}
+			if n := solves.Load(); n != 2 {
+				t.Errorf("solves = %d, want 2", n)
+			}
+		})
+	}
+}
