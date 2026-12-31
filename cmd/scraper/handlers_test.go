@@ -257,3 +257,37 @@ func TestHandleChapterRequests_OnlyCompletesWithEveryImage(t *testing.T) {
 		})
 	}
 }
+
+// The API names no website when the site of an image is not registered.
+func TestHandlers_RequestWithoutWebsite(t *testing.T) {
+	t.Run("covers", func(t *testing.T) {
+		engine := &fakeScraper{outcomes: []error{nil}}
+		producer := runImageHandler(t, handleCoversRequests, engine, `{"images":[{"url":"a"}],"uploadTarget":{"bucket":"processing"}}`)
+
+		assertTopics(t, producer, "covers.completed")
+		if !reflect.DeepEqual(engine.config, models.WebsiteConfig{}) {
+			t.Errorf("config = %+v, want empty", engine.config)
+		}
+	})
+	t.Run("images", func(t *testing.T) {
+		engine := &fakeScraper{outcomes: []error{nil}}
+		producer := runImageHandler(t, handleImagesRequests, engine, `{"imageUrls":["a"],"uploadTarget":{"bucket":"processing"}}`)
+
+		assertTopics(t, producer, "images.completed")
+		if !reflect.DeepEqual(engine.config, models.WebsiteConfig{}) {
+			t.Errorf("config = %+v, want empty", engine.config)
+		}
+	})
+	// A chapter cannot be read without the selectors of its site.
+	t.Run("chapter", func(t *testing.T) {
+		producer := runImageHandler(t, handleChapterRequests, &fakeScraper{}, `{"chapterId":"chapter"}`)
+
+		assertTopics(t, producer, "dlq")
+	})
+}
+
+func TestHandleImagesRequests_UnreadableWebsiteIsAnError(t *testing.T) {
+	producer := runImageHandler(t, handleImagesRequests, &fakeScraper{}, `{"websiteId":"site","imageUrls":["a"]}`)
+
+	assertTopics(t, producer, "dlq")
+}

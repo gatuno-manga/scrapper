@@ -238,6 +238,15 @@ func fetchWebsiteConfig(ctx context.Context, rdb *redis.Client, websiteID string
 	return wc, nil
 }
 
+// fetchOptionalWebsiteConfig is for requests that may come from a site the API
+// has not registered, which name no website: they run with an empty config.
+func fetchOptionalWebsiteConfig(ctx context.Context, rdb *redis.Client, websiteID string, embedded *models.WebsiteConfig) (models.WebsiteConfig, error) {
+	if websiteID == "" && embedded == nil {
+		return models.WebsiteConfig{}, nil
+	}
+	return fetchWebsiteConfig(ctx, rdb, websiteID, embedded)
+}
+
 // imageScraper is the part of *scraper.Scraper that needs a browser, so that
 // the handlers can be tested without one.
 type imageScraper interface {
@@ -639,7 +648,7 @@ func handleCoversRequests(ctx context.Context, consumer kafka.MessageConsumer, p
 
 		obs.From(jobCtx).Info("processing covers request", "covers", len(req.Covers))
 
-		wc, err := fetchWebsiteConfig(jobCtx, rdb, req.WebsiteID, req.WebsiteConfig)
+		wc, err := fetchOptionalWebsiteConfig(jobCtx, rdb, req.WebsiteID, req.WebsiteConfig)
 		if err != nil {
 			obs.From(jobCtx).Error("failed to fetch website config", "error", err)
 			sendToDLQ(jobCtx, producer, cfg.TopicDLQ, cfg.TopicCoversRequested, msg.Value, err)
@@ -750,7 +759,7 @@ func handleImagesRequests(ctx context.Context, consumer kafka.MessageConsumer, p
 
 		obs.From(jobCtx).Info("processing images request", "images", len(req.ImageURLs))
 
-		wc, err := fetchWebsiteConfig(jobCtx, rdb, req.WebsiteID, req.WebsiteConfig)
+		wc, err := fetchOptionalWebsiteConfig(jobCtx, rdb, req.WebsiteID, req.WebsiteConfig)
 		if err != nil {
 			obs.From(jobCtx).Error("failed to fetch website config", "error", err)
 			sendToDLQ(jobCtx, producer, cfg.TopicDLQ, cfg.TopicImagesRequested, msg.Value, err)

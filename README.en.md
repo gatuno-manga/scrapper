@@ -206,6 +206,8 @@ Failure events carry the reason in `error` and the detail in `message`:
 | `scraping.chapter.failed` | `NO_IMAGES` | No image was found. `scraping.chapter.pages_extracted` is not published either. |
 | `scraping.chapter.failed` | `IMAGES_INCOMPLETE` | Some image failed. `scraping.chapter.completed` is only published with every image. |
 
+- **Unregistered website:** cover and standalone image requests with neither `websiteId` nor `websiteConfig` run with an empty configuration. The other requests go to the DLQ.
+
 # 🤝 Contributors
 
 <a href="https://github.com/gatuno-manga/scrapper/graphs/contributors">

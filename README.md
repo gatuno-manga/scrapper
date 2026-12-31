@@ -206,6 +206,8 @@ Os eventos de falha trazem o motivo em `error` e o detalhe em `message`:
 | `scraping.chapter.failed` | `NO_IMAGES` | Nenhuma imagem foi encontrada. `scraping.chapter.pages_extracted` também não é publicado. |
 | `scraping.chapter.failed` | `IMAGES_INCOMPLETE` | Alguma imagem falhou. `scraping.chapter.completed` só é publicado com todas as imagens. |
 
+- **Site não cadastrado:** pedidos de capas e de imagens avulsas sem `websiteId` nem `websiteConfig` rodam com uma configuração vazia. Os demais pedidos vão para a DLQ.
+
 # 🤝 Contribuidores
 
 <a href="https://github.com/gatuno-manga/scrapper/graphs/contributors">
