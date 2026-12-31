@@ -146,6 +146,13 @@ type ChapterInfo struct {
 	Index        float64 `json:"index"`
 	IsFinal      bool    `json:"isFinal,omitempty"`
 	LanguageCode string  `json:"languageCode,omitempty"`
+	// ScanGroups are the groups that translated the chapter.
+	ScanGroups []ScanGroup `json:"scanGroups,omitempty"`
+}
+
+type ScanGroup struct {
+	Name string `json:"name"`
+	URL  string `json:"url,omitempty"`
 }
 
 type ChapterList struct {
