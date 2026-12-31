@@ -1,9 +1,12 @@
 package kafka
 
 import (
+	"context"
+	"net"
 	"testing"
 
 	segmentiokafka "github.com/segmentio/kafka-go"
+	"github.com/segmentio/kafka-go/protocol/produce"
 )
 
 // TestNewProducer_UsesHashBalancer guards against BUG-03: with the previous
@@ -62,5 +65,67 @@ func TestProducer_PublishUsesEmptyKey(t *testing.T) {
 	}
 	if msg.Topic != "scraping.chapter.completed" {
 		t.Fatalf("unexpected topic: %q", msg.Topic)
+	}
+}
+
+// produceRecorder answers produce requests in place of a broker.
+type produceRecorder struct {
+	request   *produce.Request
+	errorCode int16
+}
+
+func (r *produceRecorder) RoundTrip(_ context.Context, _ net.Addr, req segmentiokafka.Request) (segmentiokafka.Response, error) {
+	r.request = req.(*produce.Request)
+	return &produce.Response{Topics: []produce.ResponseTopic{{
+		Partitions: []produce.ResponsePartition{{ErrorCode: r.errorCode}},
+	}}}, nil
+}
+
+// A NestJS client only reads the replies of the partition it was assigned, so
+// a reply routed by the balancer would never reach it.
+func TestProducer_PublishToPartitionUsesTheExactPartition(t *testing.T) {
+	broker := &produceRecorder{}
+	p := NewProducer([]string{"localhost:9092"}, 10, 1, false)
+	defer p.Close()
+	p.client.Transport = broker
+
+	err := p.PublishToPartition(context.Background(), "scraping.test.reply", 7, map[string][]byte{"id": []byte("abc")}, []byte(`{"a":1}`))
+	if err != nil {
+		t.Fatalf("PublishToPartition: %v", err)
+	}
+
+	topic := broker.request.Topics[0]
+	if topic.Topic != "scraping.test.reply" || topic.Partitions[0].Partition != 7 {
+		t.Fatalf("published to %s/%d, want scraping.test.reply/7", topic.Topic, topic.Partitions[0].Partition)
+	}
+	record, err := topic.Partitions[0].RecordSet.Records.ReadRecord()
+	if err != nil {
+		t.Fatalf("ReadRecord: %v", err)
+	}
+	value, err := segmentiokafka.ReadAll(record.Value)
+	if err != nil || string(value) != `{"a":1}` {
+		t.Errorf("value = %q (%v)", value, err)
+	}
+	if len(record.Headers) != 1 || record.Headers[0].Key != "id" || string(record.Headers[0].Value) != "abc" {
+		t.Errorf("headers = %v", record.Headers)
+	}
+}
+
+// The broker reports a rejected record in the response, not as a request error.
+func TestProducer_PublishToPartitionReturnsTheBrokerError(t *testing.T) {
+	p := NewProducer([]string{"localhost:9092"}, 10, 1, false)
+	defer p.Close()
+	p.client.Transport = &produceRecorder{errorCode: int16(segmentiokafka.MessageSizeTooLarge)}
+
+	if err := p.PublishToPartition(context.Background(), "scraping.test.reply", 0, nil, nil); err == nil {
+		t.Fatal("expected the error of the broker, got nil")
+	}
+}
+
+func TestNewMessage_ExposesHeaders(t *testing.T) {
+	msg := newMessage(segmentiokafka.Message{Headers: []segmentiokafka.Header{{Key: "id", Value: []byte("abc")}}})
+
+	if string(msg.Headers["id"]) != "abc" {
+		t.Fatalf("headers = %v", msg.Headers)
 	}
 }

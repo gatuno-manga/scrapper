@@ -120,7 +120,7 @@ func main() {
 	runHandler(func() { handleNewBookRequests(ctx, newBookConsumer, producer, engine, rdb, cfg) })
 	runHandler(func() { handleCoversRequests(ctx, coversConsumer, producer, engine, s3, rdb, cfg) })
 	runHandler(func() { handleImagesRequests(ctx, imagesConsumer, producer, engine, s3, rdb, cfg) })
-	runHandler(func() { handleTestRequests(ctx, testConsumer, engine) })
+	runHandler(func() { handleTestRequests(ctx, testConsumer, producer, engine.ExecuteTestScript) })
 
 	<-ctx.Done()
 	slog.Info("shutting down, draining in-flight jobs", "grace_period", cfg.ShutdownGracePeriod)
@@ -141,7 +141,7 @@ func main() {
 
 // publishOrLog publishes a message to a Kafka topic and logs a critical error
 // if delivery fails. Call sites must NOT silently discard the error.
-func publishOrLog(ctx context.Context, producer *kafka.Producer, topic string, msg interface{}) {
+func publishOrLog(ctx context.Context, producer kafka.Publisher, topic string, msg interface{}) {
 	if err := producer.Publish(ctx, topic, msg); err != nil {
 		metrics.KafkaPublishFailuresTotal.WithLabelValues(topic).Inc()
 		obs.From(ctx).Error("failed to publish", "topic", topic, "error", err)
@@ -151,7 +151,7 @@ func publishOrLog(ctx context.Context, producer *kafka.Producer, topic string, m
 // publishKeyedOrLog is publishOrLog with an explicit partition key. Use it
 // for events scoped to the same entity (chapter/book/job) so they land on
 // the same partition and downstream consumers observe them in order.
-func publishKeyedOrLog(ctx context.Context, producer *kafka.Producer, topic, key string, msg interface{}) {
+func publishKeyedOrLog(ctx context.Context, producer kafka.Publisher, topic, key string, msg interface{}) {
 	if err := producer.PublishKeyed(ctx, topic, key, msg); err != nil {
 		metrics.KafkaPublishFailuresTotal.WithLabelValues(topic).Inc()
 		obs.From(ctx).Error("failed to publish", "topic", topic, "error", err)
@@ -198,7 +198,7 @@ func redactPayload(payload []byte) string {
 
 // sendToDLQ routes an unprocessable message to the dead-letter queue topic so
 // it can be inspected and replayed later without blocking the main consumer.
-func sendToDLQ(ctx context.Context, producer *kafka.Producer, dlqTopic, originalTopic string, payload []byte, reason error) {
+func sendToDLQ(ctx context.Context, producer kafka.Publisher, dlqTopic, originalTopic string, payload []byte, reason error) {
 	metrics.DLQTotal.WithLabelValues(originalTopic).Inc()
 	metrics.JobsTotal.WithLabelValues(originalTopic, "dlq").Inc()
 	dlqMsg := models.DeadLetterMessage{
@@ -213,7 +213,7 @@ func sendToDLQ(ctx context.Context, producer *kafka.Producer, dlqTopic, original
 }
 
 // commitOrLog commits a Kafka message offset and logs a critical error on failure.
-func commitOrLog(ctx context.Context, consumer *kafka.Consumer, msg kafka.Message) {
+func commitOrLog(ctx context.Context, consumer kafka.MessageConsumer, msg kafka.Message) {
 	if err := consumer.Commit(ctx, msg); err != nil {
 		obs.From(ctx).Error("failed to commit kafka offset", "error", err)
 	}
@@ -238,7 +238,37 @@ func fetchWebsiteConfig(ctx context.Context, rdb *redis.Client, websiteID string
 	return wc, nil
 }
 
-func handleChapterRequests(ctx context.Context, consumer *kafka.Consumer, producer *kafka.Producer, engine *scraper.Scraper, s3 *storage.S3Client, rdb *redis.Client, cfg config.Config) {
+// fetchOptionalWebsiteConfig is for requests that may come from a site the API
+// has not registered, which name no website: they run with an empty config.
+func fetchOptionalWebsiteConfig(ctx context.Context, rdb *redis.Client, websiteID string, embedded *models.WebsiteConfig) (models.WebsiteConfig, error) {
+	if websiteID == "" && embedded == nil {
+		return models.WebsiteConfig{}, nil
+	}
+	return fetchWebsiteConfig(ctx, rdb, websiteID, embedded)
+}
+
+// imageScraper is the part of *scraper.Scraper that needs a browser, so that
+// the handlers can be tested without one.
+type imageScraper interface {
+	ScrapeChapter(ctx context.Context, req models.ScrapingChapterRequest, config models.WebsiteConfig, timings *scraper.PhaseTimings) (string, []string, <-chan scraper.ImageResult, func(), error)
+	ScrapeCovers(ctx context.Context, req models.ScrapingCoversRequest, config models.WebsiteConfig) (<-chan scraper.ImageResult, func())
+	ScrapeImages(ctx context.Context, req models.ScrapingImagesRequest, config models.WebsiteConfig) (<-chan scraper.ImageResult, func())
+}
+
+// chapterOutcome decides whether a chapter may be published as completed. The
+// API replaces the pages it has with the ones of the completion event, so an
+// incomplete chapter has to fail instead. An empty errorCode means complete.
+func chapterOutcome(found, failed int) (errorCode, message string) {
+	if found == 0 {
+		return "NO_IMAGES", "no images found on the chapter page"
+	}
+	if failed > 0 {
+		return "IMAGES_INCOMPLETE", fmt.Sprintf("%d of %d images failed", failed, found)
+	}
+	return "", ""
+}
+
+func handleChapterRequests(ctx context.Context, consumer kafka.MessageConsumer, producer kafka.Publisher, engine imageScraper, s3 *storage.S3Client, rdb *redis.Client, cfg config.Config) {
 	for {
 		msg, err := consumer.Fetch(ctx)
 		if err != nil {
@@ -273,6 +303,16 @@ func handleChapterRequests(ctx context.Context, consumer *kafka.Consumer, produc
 			obs.From(jobCtx).Info("processing chapter request")
 
 			jobStart := time.Now()
+			failChapter := func(errorCode, message string) {
+				metrics.JobsTotal.WithLabelValues(cfg.TopicChapterRequested, "failed").Inc()
+				metrics.JobDurationSeconds.WithLabelValues(cfg.TopicChapterRequested).Observe(time.Since(jobStart).Seconds())
+				publishKeyedOrLog(jobCtx, producer, cfg.TopicChapterFailed, req.ChapterID, models.ScrapingChapterFailed{
+					JobID:     req.JobID,
+					ChapterID: req.ChapterID,
+					Error:     errorCode,
+					Message:   message,
+				})
+			}
 
 			wc, err := fetchWebsiteConfig(jobCtx, rdb, req.WebsiteID, req.WebsiteConfig)
 			if err != nil {
@@ -284,19 +324,20 @@ func handleChapterRequests(ctx context.Context, consumer *kafka.Consumer, produc
 			timings := &scraper.PhaseTimings{}
 			title, imageUrls, results, cleanup, err := engine.ScrapeChapter(jobCtx, req, wc, timings)
 			if err != nil {
-				metrics.JobsTotal.WithLabelValues(cfg.TopicChapterRequested, "failed").Inc()
-				metrics.JobDurationSeconds.WithLabelValues(cfg.TopicChapterRequested).Observe(time.Since(jobStart).Seconds())
 				obs.From(jobCtx).Error("scrape failed", "error", err,
 					"sem_wait_ms", timings.SemWaitMs, "solve_ms", timings.SolveMs, "nav_ms", timings.NavMs, "prepare_ms", timings.PrepareMs)
-				publishKeyedOrLog(jobCtx, producer, cfg.TopicChapterFailed, req.ChapterID, models.ScrapingChapterFailed{
-					JobID:     req.JobID,
-					ChapterID: req.ChapterID,
-					Error:     "SCRAPE_FAILED",
-					Message:   err.Error(),
-				})
+				failChapter("SCRAPE_FAILED", err.Error())
 				return
 			}
 			defer cleanup()
+
+			if errorCode, message := chapterOutcome(len(imageUrls), 0); errorCode != "" {
+				for range results {
+				}
+				obs.From(jobCtx).Error("scrape failed", "error", message)
+				failChapter(errorCode, message)
+				return
+			}
 
 			// Emit intermediate event for Fast-Track reading
 			intermediateImages := make([]models.ScrapedImage, 0, len(imageUrls))
@@ -390,13 +431,21 @@ func handleChapterRequests(ctx context.Context, consumer *kafka.Consumer, produc
 				scImages = append(scImages, pi.Image)
 			}
 
-			publishKeyedOrLog(jobCtx, producer, cfg.TopicChapterCompleted, req.ChapterID, models.ScrapingChapterCompleted{
-				JobID:        req.JobID,
-				ChapterID:    req.ChapterID,
-				ScrapedTitle: title,
-				TotalImages:  len(scImages),
-				Images:       scImages,
-			})
+			event := "chapter.completed"
+			if errorCode, message := chapterOutcome(len(imageUrls), imagesFailed); errorCode != "" {
+				event = "chapter.failed"
+				failChapter(errorCode, message)
+			} else {
+				metrics.JobsTotal.WithLabelValues(cfg.TopicChapterRequested, "ok").Inc()
+				metrics.JobDurationSeconds.WithLabelValues(cfg.TopicChapterRequested).Observe(time.Since(jobStart).Seconds())
+				publishKeyedOrLog(jobCtx, producer, cfg.TopicChapterCompleted, req.ChapterID, models.ScrapingChapterCompleted{
+					JobID:        req.JobID,
+					ChapterID:    req.ChapterID,
+					ScrapedTitle: title,
+					TotalImages:  len(scImages),
+					Images:       scImages,
+				})
+			}
 
 			// downloadUploadMs covers both the concurrent download workers and the
 			// serial upload loop, which overlap (uploads start as soon as the first
@@ -424,10 +473,8 @@ func handleChapterRequests(ctx context.Context, consumer *kafka.Consumer, produc
 			if timings.SolveMs > 0 {
 				metrics.PhaseDurationSeconds.WithLabelValues("solve").Observe(float64(timings.SolveMs) / 1000)
 			}
-			metrics.JobsTotal.WithLabelValues(cfg.TopicChapterRequested, "ok").Inc()
-			metrics.JobDurationSeconds.WithLabelValues(cfg.TopicChapterRequested).Observe(time.Since(jobStart).Seconds())
 
-			obs.From(jobCtx).Info("chapter.completed",
+			obs.From(jobCtx).Info(event,
 				"duration_ms", time.Since(jobStart).Milliseconds(),
 				"sem_wait_ms", timings.SemWaitMs,
 				"solve_ms", timings.SolveMs,
@@ -571,7 +618,7 @@ func handleNewBookRequests(ctx context.Context, consumer *kafka.Consumer, produc
 	}
 }
 
-func handleCoversRequests(ctx context.Context, consumer *kafka.Consumer, producer *kafka.Producer, engine *scraper.Scraper, s3 *storage.S3Client, rdb *redis.Client, cfg config.Config) {
+func handleCoversRequests(ctx context.Context, consumer kafka.MessageConsumer, producer kafka.Publisher, engine imageScraper, s3 *storage.S3Client, rdb *redis.Client, cfg config.Config) {
 	obs.From(ctx).Info("starting listener", "topic", cfg.TopicCoversRequested)
 	for {
 		msg, err := consumer.Fetch(ctx)
@@ -601,10 +648,16 @@ func handleCoversRequests(ctx context.Context, consumer *kafka.Consumer, produce
 
 		obs.From(jobCtx).Info("processing covers request", "covers", len(req.Covers))
 
-		wc, err := fetchWebsiteConfig(jobCtx, rdb, req.WebsiteID, req.WebsiteConfig)
+		wc, err := fetchOptionalWebsiteConfig(jobCtx, rdb, req.WebsiteID, req.WebsiteConfig)
 		if err != nil {
 			obs.From(jobCtx).Error("failed to fetch website config", "error", err)
 			sendToDLQ(jobCtx, producer, cfg.TopicDLQ, cfg.TopicCoversRequested, msg.Value, err)
+			publishKeyedOrLog(jobCtx, producer, cfg.TopicCoversFailed, req.JobID, models.ScrapingCoversFailed{
+				JobID:   req.JobID,
+				BookID:  req.BookID,
+				Error:   "CONFIG_UNAVAILABLE",
+				Message: err.Error(),
+			})
 			commitOrLog(jobCtx, consumer, msg)
 			continue
 		}
@@ -618,8 +671,10 @@ func handleCoversRequests(ctx context.Context, consumer *kafka.Consumer, produce
 			defer cleanup()
 
 			coverResults := make([]models.ScrapingCoverResult, 0, len(req.Covers))
+			var lastErr error
 			for r := range results {
 				if r.Error != nil {
+					lastErr = r.Error
 					metrics.ImagesTotal.WithLabelValues("download_failed").Inc()
 					obs.From(jobCtx).Debug("cover download failed", "image_index", r.Index, "error", r.Error)
 					continue
@@ -633,6 +688,7 @@ func handleCoversRequests(ctx context.Context, consumer *kafka.Consumer, produce
 				// Path pattern: <prefix>/<shard>/<uuid>.jpg
 				imgID, err := newImageID()
 				if err != nil {
+					lastErr = err
 					obs.From(jobCtx).Warn("failed to generate cover id", "image_index", r.Index, "error", err)
 					r.Data = nil
 					continue
@@ -640,6 +696,7 @@ func handleCoversRequests(ctx context.Context, consumer *kafka.Consumer, produce
 				rawName, targetName := generateS3Keys(req.UploadTarget.PathPrefix, imgID)
 
 				if _, err := s3.Upload(jobCtx, req.UploadTarget.Bucket, rawName, r.Data); err != nil {
+					lastErr = err
 					metrics.ImagesTotal.WithLabelValues("upload_failed").Inc()
 					obs.From(jobCtx).Error("cover upload failed", "image_index", r.Index, "error", err)
 					r.Data = nil
@@ -668,6 +725,19 @@ func handleCoversRequests(ctx context.Context, consumer *kafka.Consumer, produce
 				r.Data = nil
 			}
 
+			if len(req.Covers) > 0 && len(coverResults) == 0 {
+				metrics.JobsTotal.WithLabelValues(cfg.TopicCoversRequested, "failed").Inc()
+				metrics.JobDurationSeconds.WithLabelValues(cfg.TopicCoversRequested).Observe(time.Since(jobStart).Seconds())
+				obs.From(jobCtx).Error("covers scrape failed", "total", len(req.Covers), "error", lastErr)
+				publishKeyedOrLog(jobCtx, producer, cfg.TopicCoversFailed, req.JobID, models.ScrapingCoversFailed{
+					JobID:   req.JobID,
+					BookID:  req.BookID,
+					Error:   "SCRAPE_FAILED",
+					Message: fmt.Sprintf("none of the %d covers was stored: %v", len(req.Covers), lastErr),
+				})
+				return
+			}
+
 			// Emit final completion event
 			publishKeyedOrLog(jobCtx, producer, cfg.TopicCoversCompleted, req.JobID, models.ScrapingCoversCompleted{
 				JobID:        req.JobID,
@@ -682,7 +752,7 @@ func handleCoversRequests(ctx context.Context, consumer *kafka.Consumer, produce
 	}
 }
 
-func handleImagesRequests(ctx context.Context, consumer *kafka.Consumer, producer *kafka.Producer, engine *scraper.Scraper, s3 *storage.S3Client, rdb *redis.Client, cfg config.Config) {
+func handleImagesRequests(ctx context.Context, consumer kafka.MessageConsumer, producer kafka.Publisher, engine imageScraper, s3 *storage.S3Client, rdb *redis.Client, cfg config.Config) {
 	obs.From(ctx).Info("starting listener", "topic", cfg.TopicImagesRequested)
 	for {
 		msg, err := consumer.Fetch(ctx)
@@ -712,7 +782,7 @@ func handleImagesRequests(ctx context.Context, consumer *kafka.Consumer, produce
 
 		obs.From(jobCtx).Info("processing images request", "images", len(req.ImageURLs))
 
-		wc, err := fetchWebsiteConfig(jobCtx, rdb, req.WebsiteID, req.WebsiteConfig)
+		wc, err := fetchOptionalWebsiteConfig(jobCtx, rdb, req.WebsiteID, req.WebsiteConfig)
 		if err != nil {
 			obs.From(jobCtx).Error("failed to fetch website config", "error", err)
 			sendToDLQ(jobCtx, producer, cfg.TopicDLQ, cfg.TopicImagesRequested, msg.Value, err)
@@ -770,12 +840,17 @@ func handleImagesRequests(ctx context.Context, consumer *kafka.Consumer, produce
 				r.Data = nil
 			}
 
+			source := req.Source
+			if source == "" {
+				source = "CHAPTER"
+			}
+
 			// Emit final completion event for Images batch
 			publishKeyedOrLog(jobCtx, producer, cfg.TopicImagesCompleted, req.JobID, models.ScrapingImagesCompleted{
 				JobID:        req.JobID,
 				EntityID:     req.EntityID,
-				Source:       "CHAPTER",
-				Format:       "images",
+				Source:       source,
+				Format:       req.Format,
 				URLMap:       urlMap,
 			})
 
@@ -786,10 +861,9 @@ func handleImagesRequests(ctx context.Context, consumer *kafka.Consumer, produce
 	}
 }
 
-func handleTestRequests(ctx context.Context, consumer *kafka.Consumer, engine *scraper.Scraper) {
+func handleTestRequests(ctx context.Context, consumer kafka.MessageConsumer, producer kafka.Publisher, execute func(context.Context, models.ScrapingTestRequest) (interface{}, error)) {
 	for {
-		var req models.ScrapingTestRequest
-		msg, err := consumer.FetchMessage(ctx, &req)
+		msg, err := consumer.Fetch(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -798,10 +872,19 @@ func handleTestRequests(ctx context.Context, consumer *kafka.Consumer, engine *s
 			continue
 		}
 
+		var req models.ScrapingTestRequest
+		if err := json.Unmarshal(msg.Value, &req); err != nil {
+			obs.From(ctx).Error("error deserializing test message", "error", err, "payload", payloadFingerprint(msg.Value))
+			replyToTest(ctx, producer, msg, nil, err)
+			commitOrLog(ctx, consumer, msg)
+			continue
+		}
+
 		jobCtx := obs.With(ctx, slog.With("target_url", req.TargetURL))
 
-		res, err := engine.ExecuteTestScript(jobCtx, req)
+		res, err := execute(jobCtx, req)
 		obs.From(jobCtx).Info("test result", "result", res, "error", err)
+		replyToTest(jobCtx, producer, msg, res, err)
 
 		// Commit after execution regardless of result, test jobs are best-effort.
 		commitOrLog(jobCtx, consumer, msg)

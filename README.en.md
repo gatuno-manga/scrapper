@@ -194,9 +194,24 @@ go tool pprof -http=:8080 http://localhost:6060/debug/pprof/heap
 | `TOPIC_UPDATE_BOOK_COMPLETED` | Output | `scraping.update-book.completed` |
 | `TOPIC_BOOK_FAILED` | Output | `scraping.book.failed` |
 | `TOPIC_COVERS_COMPLETED` | Output | `scraping.covers.completed` |
+| `TOPIC_COVERS_FAILED` | Output | `scraping.covers.failed` |
 | `TOPIC_IMAGES_COMPLETED` | Output | `scraping.images.completed` |
 | `TOPIC_IMAGE_PROCESSING` | Output | `image.processing.requested` |
 | `TOPIC_DLQ` | Output | `scraping.dlq` |
+
+Failure events carry the reason in `error` and the detail in `message`:
+
+| Event | `error` | When |
+| :--- | :--- | :--- |
+| `scraping.chapter.failed` | `SCRAPE_FAILED` | The chapter page could not be read. |
+| `scraping.chapter.failed` | `NO_IMAGES` | No image was found. `scraping.chapter.pages_extracted` is not published either. |
+| `scraping.chapter.failed` | `IMAGES_INCOMPLETE` | Some image failed. `scraping.chapter.completed` is only published with every image. |
+| `scraping.covers.failed` | `SCRAPE_FAILED` | None of the requested covers was stored. With some of them, `scraping.covers.completed` is published with the ones that worked. |
+| `scraping.covers.failed` | `CONFIG_UNAVAILABLE` | The website configuration could not be read. The request also goes to the DLQ. |
+
+- **Unregistered website:** cover and standalone image requests with neither `websiteId` nor `websiteConfig` run with an empty configuration. The other requests go to the DLQ.
+- **Standalone images:** `scraping.images.completed` repeats the `source` and `format` of the request. Without `source`, it is `CHAPTER`.
+- **Test script:** requests on `scraping.test` follow the request-reply protocol of the NestJS Kafka client. The reply goes to the topic and partition in the `kafka_replyTopic` and `kafka_replyPartition` headers, with the same `kafka_correlationId`: the value is the script result as JSON, or the error comes in the `kafka_nest-err` header. Without those headers, the result is only logged.
 
 # 🤝 Contributors
 
