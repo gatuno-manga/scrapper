@@ -355,15 +355,69 @@ func TestClearance_UselessOneCostsOneSolvePerJob(t *testing.T) {
 	site := newProtectedSite(t)
 	site.refuseAll = true
 	engine := newTestEngine(pool, site.URL)
+	holdClearance(t, engine, site.URL)
 
 	for job := 1; job <= 2; job++ {
 		ctx, _ := jobContext(t)
 		if err := chapterScriptPath.run(ctx, engine, site.URL, models.WebsiteConfig{UseFlareSolverr: true}); err == nil {
 			t.Fatal("the site never accepts the clearance, but the job succeeded")
 		}
-		if n := site.solveCount(); n != job {
+		if n := site.solveCount() - 1; n != job {
 			t.Errorf("%d solves after %d jobs", n, job)
 		}
+	}
+}
+
+// Some sites challenge one request of the page whatever the clearance is, and
+// their chapters are complete without it.
+func TestClearance_PartThatIsAlwaysChallengedDoesNotFailTheJob(t *testing.T) {
+	pool := newBrowserPoolOrSkip(t)
+	for _, path := range []scrapePath{
+		{"chapter", func(ctx context.Context, s *Scraper, siteURL string, config models.WebsiteConfig) error {
+			config.Selector = "img"
+			_, urls, results, cleanup, err := s.ScrapeChapter(ctx, models.ScrapingChapterRequest{TargetURL: siteURL}, config, nil)
+			if err != nil {
+				return err
+			}
+			if err := drain(results, cleanup); err != nil || len(urls) != 2 {
+				return fmt.Errorf("got %d of 2 pages, download error %v", len(urls), err)
+			}
+			return nil
+		}},
+		{"book", func(ctx context.Context, s *Scraper, siteURL string, config models.WebsiteConfig) error {
+			_, err := s.ScrapeUpdateBook(ctx, models.ScrapingUpdateBookRequest{TargetURL: siteURL, Script: "({title: 'x', chapters: []})"}, config)
+			return err
+		}},
+	} {
+		t.Run(path.name, func(t *testing.T) {
+			var solves atomic.Int64
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/v1":
+					fmt.Fprintf(w, `{"status":"ok","solution":{"userAgent":"agent","cookies":[{"name":"cf_clearance","value":"token-%d","domain":"127.0.0.1","path":"/"}]}}`, solves.Add(1))
+				case r.URL.Path == "/part":
+					w.Header().Set("Cf-Mitigated", "challenge")
+					w.WriteHeader(http.StatusForbidden)
+				case strings.HasSuffix(r.URL.Path, ".jpg"):
+					w.Header().Set("Content-Type", "image/jpeg")
+					fmt.Fprint(w, "image")
+				default:
+					w.Header().Set("Content-Type", "text/html")
+					fmt.Fprint(w, `<img src="/1.jpg"><img src="/2.jpg"><script>fetch('/part')</script>`)
+				}
+			}))
+			defer ts.Close()
+			engine := newTestEngine(pool, ts.URL)
+			holdClearance(t, engine, ts.URL)
+
+			ctx, _ := jobContext(t)
+			if err := path.run(ctx, engine, ts.URL, models.WebsiteConfig{UseFlareSolverr: true}); err != nil {
+				t.Errorf("the job failed: %v", err)
+			}
+			if n := solves.Load(); n > 2 {
+				t.Errorf("solves = %d, want at most one after the cached clearance", n)
+			}
+		})
 	}
 }
 

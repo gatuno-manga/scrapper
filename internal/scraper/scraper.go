@@ -39,7 +39,6 @@ func NewScraper(pool *BrowserPool, cacheMaxSize int64, limiter ratelimit.RateLim
 		semaphore:    semaphore,
 		flareSolverr: flareSolverr,
 
-
 		pageWorkLimit:      5 * time.Minute,
 		chapterScriptLimit: time.Minute,
 	}
@@ -109,9 +108,7 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 
 	title, imageUrls, results, cleanup, err := s.scrapeChapterPage(ctx, req, config, timings, releaseSem)
 	if errors.Is(err, errClearanceRefused) {
-		if err = s.solveAgain(ctx, req.TargetURL, config); err == nil {
-			title, imageUrls, results, cleanup, err = s.scrapeChapterPage(ctx, req, config, timings, releaseSem)
-		}
+		title, imageUrls, results, cleanup, err = s.scrapeChapterPage(withClearanceRetry(ctx), req, config, timings, releaseSem)
 	}
 	if err != nil {
 		releaseSem()
@@ -362,12 +359,12 @@ func (s *Scraper) ScrapeBatchImages(ctx context.Context, page playwright.Page, c
 					if u != nil && u.Host != "" {
 						domain = u.Host
 					}
-					
+
 					if err := s.limiter.Wait(ctx, domain, rateLimit(config)); err != nil {
 						results <- ImageResult{Index: j.index, Error: err}
 						continue
 					}
-					
+
 					if err := waitOrDone(ctx, downloadJitter(config)); err != nil {
 						results <- ImageResult{Index: j.index, Error: err}
 						continue
@@ -398,6 +395,14 @@ type bookScrapeInput struct {
 // It acquires a browser context, navigates to the page, evaluates the extraction
 // script and returns a parsed ScrapingBookCompleted result.
 func (s *Scraper) scrapeBookPage(ctx context.Context, in bookScrapeInput) (models.ScrapingBookCompleted, error) {
+	book, err := s.scrapeBookPageOnce(ctx, in)
+	if errors.Is(err, errClearanceRefused) {
+		return s.scrapeBookPageOnce(withClearanceRetry(ctx), in)
+	}
+	return book, err
+}
+
+func (s *Scraper) scrapeBookPageOnce(ctx context.Context, in bookScrapeInput) (models.ScrapingBookCompleted, error) {
 	domain := extractDomain(in.TargetURL)
 	releaseSem, err := s.semaphore.Acquire(ctx, domain, in.WebsiteConfig.ConcurrencyLimit)
 	if err != nil {
@@ -847,7 +852,9 @@ func (s *Scraper) loadPage(ctx context.Context, page playwright.Page, bCtx playw
 
 	if config.CloudflareBypass {
 		obs.From(ctx).Info("cloudflare bypass enabled, waiting 5s", "target_url", targetURL)
-		time.Sleep(5 * time.Second)
+		if err := waitOrDone(ctx, 5*time.Second); err != nil {
+			return nil, err
+		}
 	}
 
 	// Handle age confirmation popup for SPAs if script is provided

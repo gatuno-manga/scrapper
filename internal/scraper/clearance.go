@@ -41,13 +41,17 @@ func (s *Scraper) newContext(ctx context.Context, targetURL string, config model
 		start := time.Now()
 		held, reused, err := s.solve(ctx, targetURL, proxy)
 		if timings != nil {
-			timings.SolveMs = time.Since(start).Milliseconds()
+			timings.SolveMs += time.Since(start).Milliseconds()
 		}
 		if ctx.Err() != nil {
 			return nil, config, ctx.Err()
 		}
+		retry := ctx.Value(clearanceRetryKey{}) != nil
+		if err != nil && retry {
+			return nil, config, fmt.Errorf("%w, and there is no new one: %w", errClearanceRefused, err)
+		}
 		if err == nil {
-			job = &clearanceJob{targetURL: targetURL, proxy: proxy, site: config, held: held, reused: reused, cached: reused}
+			job = &clearanceJob{targetURL: targetURL, proxy: proxy, site: config, held: held, reused: reused && !retry}
 			config = withSolution(config, held.solution)
 			job.headers = config.Headers
 		}
@@ -107,8 +111,7 @@ type clearanceJob struct {
 
 	mu         sync.Mutex
 	held       *clearance
-	reused     bool
-	cached     bool // like reused, but stays set after a renewal
+	reused     bool // held came from the cache, and was not renewed since
 	challenged bool
 }
 
@@ -155,9 +158,9 @@ func clearanceCovers(solution flaresolverr.Solution, responseURL string) bool {
 	return true
 }
 
-// clearanceRefused reports whether the site challenged a job whose clearance
-// came from the cache, and that was not renewed since. One solved for the job
-// itself does not count: some sites always challenge a part of the page.
+// clearanceRefused reports whether the site challenged a clearance that the job
+// got from the cache and could not renew. One solved for the job itself does not
+// count: some sites always challenge a part of the page.
 func (s *Scraper) clearanceRefused(bCtx playwright.BrowserContext) bool {
 	value, ok := s.clearances.jobs.Load(bCtx)
 	if !ok {
@@ -166,20 +169,17 @@ func (s *Scraper) clearanceRefused(bCtx playwright.BrowserContext) bool {
 	job := value.(*clearanceJob)
 	job.mu.Lock()
 	defer job.mu.Unlock()
-	return job.challenged && job.cached
+	return job.challenged && job.reused
 }
 
-// solveAgain fails when there is no new clearance. Unlike a site that may not
-// be challenging, this one is known to refuse a job without it.
-func (s *Scraper) solveAgain(ctx context.Context, targetURL string, config models.WebsiteConfig) error {
-	proxy, err := parseProxyURL(config.ProxyURL)
-	if err == nil {
-		_, _, err = s.solve(ctx, targetURL, proxy)
-	}
-	if err != nil {
-		return fmt.Errorf("%w, and there is no new one: %w", errClearanceRefused, err)
-	}
-	return nil
+type clearanceRetryKey struct{}
+
+// withClearanceRetry is for the second run of a job that ended with
+// errClearanceRefused. Whatever clearance it gets is newer than the refused one,
+// so it counts as solved for the job. Without one the job fails, because the
+// site is known to refuse it.
+func withClearanceRetry(ctx context.Context) context.Context {
+	return context.WithValue(ctx, clearanceRetryKey{}, true)
 }
 
 // renewClearance puts a new clearance in the page's context when the site
@@ -195,7 +195,6 @@ func (s *Scraper) renewClearance(ctx context.Context, page playwright.Page) bool
 	job := value.(*clearanceJob)
 	job.mu.Lock()
 	renew := job.challenged && job.reused
-	job.reused = false
 	job.mu.Unlock()
 	if !renew {
 		return false
@@ -206,7 +205,7 @@ func (s *Scraper) renewClearance(ctx context.Context, page playwright.Page) bool
 		return false
 	}
 	job.mu.Lock()
-	job.held, job.challenged = held, false
+	job.held, job.reused, job.challenged = held, false, false
 	job.mu.Unlock()
 
 	config := withSolution(job.site, held.solution)
