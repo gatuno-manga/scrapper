@@ -573,12 +573,12 @@ func TestClearance_RefusedAfterTheNavigationIsNotACompleteChapter(t *testing.T) 
 	}
 }
 
-// protectedAPI is a site whose document always loads, while its API refuses the
-// clearances before the oldest valid one.
+// protectedAPI is a site whose API refuses the clearances before the oldest
+// valid one. The document has a limit of its own, and loads by default.
 type protectedAPI struct {
 	*httptest.Server
-	solves, oldestValid atomic.Int64
-	onRequest           func(clearance int64)
+	solves, oldestValid, oldestForDocument atomic.Int64
+	onRequest                              func(path string)
 }
 
 func newProtectedAPI(t *testing.T) *protectedAPI {
@@ -588,22 +588,22 @@ func newProtectedAPI(t *testing.T) *protectedAPI {
 		if cookie, err := r.Cookie("cf_clearance"); err == nil {
 			fmt.Sscanf(cookie.Value, "token-%d", &clearance)
 		}
+		if site.onRequest != nil {
+			site.onRequest(r.URL.Path)
+		}
+		refused := r.URL.Path == "/more" && clearance < site.oldestValid.Load() ||
+			r.URL.Path == "/" && clearance < site.oldestForDocument.Load()
 		switch {
+		case refused:
+			w.Header().Set("Cf-Mitigated", "challenge")
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, "<title>Just a moment...</title>")
 		case r.URL.Path == "/v1":
 			fmt.Fprintf(w, `{"status":"ok","solution":{"userAgent":"agent","cookies":[{"name":"cf_clearance","value":"token-%d","domain":"127.0.0.1","path":"/"}]}}`, site.solves.Add(1))
 		case strings.HasSuffix(r.URL.Path, ".jpg"):
 			w.Header().Set("Content-Type", "image/jpeg")
 			fmt.Fprint(w, "image")
 		case r.URL.Path == "/more":
-			if site.onRequest != nil {
-				site.onRequest(clearance)
-			}
-			if clearance < site.oldestValid.Load() {
-				w.Header().Set("Cf-Mitigated", "challenge")
-				w.WriteHeader(http.StatusForbidden)
-				fmt.Fprint(w, "<title>Just a moment...</title>")
-				return
-			}
 			fmt.Fprint(w, `["/3.jpg","/4.jpg"]`)
 		default:
 			w.Header().Set("Content-Type", "text/html")
@@ -621,28 +621,52 @@ func newProtectedAPI(t *testing.T) *protectedAPI {
 
 // While the job runs, another one caches a clearance that the site then refuses
 // as well. Taking it as good would publish half of the chapter.
-func TestClearance_SecondRunDoesNotTrustAnOlderClearance(t *testing.T) {
+func TestClearance_RefusedJobDoesNotTrustAnOlderClearance(t *testing.T) {
 	pool := newBrowserPoolOrSkip(t)
-	site := newProtectedAPI(t)
-	engine := newTestEngine(pool, site.URL)
-	holdClearance(t, engine, site.URL)
-	site.oldestValid.Store(3)
-	var once sync.Once
-	site.onRequest = func(int64) {
-		once.Do(func() {
-			held, _, _ := engine.solve(context.Background(), site.URL, nil)
-			engine.clearances.drop(newClearanceKey(site.URL, nil), held)
-			engine.solve(context.Background(), site.URL, nil)
-		})
-	}
+	const script = `async () => { const r = await fetch('/more'); return ['/1.jpg', '/2.jpg', ...(r.ok ? await r.json() : [])].map(p => new URL(p, location.href).href); }`
 
-	ctx, _ := jobContext(t)
-	_, urls, results, cleanup, err := engine.ScrapeChapter(ctx, models.ScrapingChapterRequest{TargetURL: site.URL}, models.WebsiteConfig{UseFlareSolverr: true, Selector: "img"}, nil)
-	if err != nil {
-		t.Fatalf("ScrapeChapter: %v", err)
-	}
-	if err := drain(results, cleanup); err != nil || len(urls) != 4 {
-		t.Errorf("got %d of 4 pages, download error %v", len(urls), err)
+	for _, tc := range []struct {
+		name        string
+		config      models.WebsiteConfig
+		refusedPath string // where the job meets the first refusal
+	}{
+		{"second run", models.WebsiteConfig{Selector: "img"}, "/more"},
+		{"renewal after the navigation", models.WebsiteConfig{Selector: "img"}, "/"},
+		{"renewal after the chapter script", models.WebsiteConfig{ChapterExtractScript: script}, "/more"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			site := newProtectedAPI(t)
+			engine := newTestEngine(pool, site.URL)
+			holdClearance(t, engine, site.URL)
+			site.oldestValid.Store(3)
+			if tc.refusedPath == "/" {
+				site.oldestForDocument.Store(2)
+			}
+			var once sync.Once
+			site.onRequest = func(path string) {
+				if path != tc.refusedPath {
+					return
+				}
+				once.Do(func() {
+					held, _, _ := engine.solve(context.Background(), site.URL, nil)
+					engine.clearances.drop(newClearanceKey(site.URL, nil), held)
+					engine.solve(context.Background(), site.URL, nil)
+				})
+			}
+
+			ctx, _ := jobContext(t)
+			tc.config.UseFlareSolverr = true
+			_, urls, results, cleanup, err := engine.ScrapeChapter(ctx, models.ScrapingChapterRequest{TargetURL: site.URL}, tc.config, nil)
+			if err != nil {
+				t.Fatalf("ScrapeChapter: %v", err)
+			}
+			if err := drain(results, cleanup); err != nil || len(urls) != 4 {
+				t.Errorf("got %d of 4 pages, download error %v", len(urls), err)
+			}
+			if n := site.solves.Load(); n != 3 {
+				t.Errorf("solves = %d, want 3: the first one, the other job's, and one for this job", n)
+			}
+		})
 	}
 }
 
