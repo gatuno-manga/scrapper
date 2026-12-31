@@ -4,10 +4,14 @@ import (
 	"context"
 	"net/url"
 	"sync"
-	"time"
 
 	"golang.org/x/time/rate"
 )
+
+type bucketKey struct {
+	domain string
+	limit  Limit
+}
 
 type MemoryRateLimiter struct {
 	limiters sync.Map
@@ -17,7 +21,7 @@ func NewMemoryRateLimiter() *MemoryRateLimiter {
 	return &MemoryRateLimiter{}
 }
 
-func (m *MemoryRateLimiter) Wait(ctx context.Context, domain string) error {
+func (m *MemoryRateLimiter) Wait(ctx context.Context, domain string, limit Limit) error {
 	u, err := url.Parse(domain)
 	dom := "global"
 	if err == nil && u.Host != "" {
@@ -26,13 +30,14 @@ func (m *MemoryRateLimiter) Wait(ctx context.Context, domain string) error {
 		dom = domain
 	}
 
+	limit = limit.orDefault()
+	key := bucketKey{domain: dom, limit: limit}
 	var limiter *rate.Limiter
-	if l, ok := m.limiters.Load(dom); ok {
+	if l, ok := m.limiters.Load(key); ok {
 		limiter = l.(*rate.Limiter)
 	} else {
-		// Default: 3 requests per second, burst of 5
-		newLimiter := rate.NewLimiter(rate.Every(333*time.Millisecond), 5)
-		actual, _ := m.limiters.LoadOrStore(dom, newLimiter)
+		newLimiter := rate.NewLimiter(rate.Limit(limit.PerSecond), limit.Burst)
+		actual, _ := m.limiters.LoadOrStore(key, newLimiter)
 		limiter = actual.(*rate.Limiter)
 	}
 

@@ -10,7 +10,27 @@ import (
 )
 
 type RateLimiter interface {
-	Wait(ctx context.Context, domain string) error
+	Wait(ctx context.Context, domain string, limit Limit) error
+}
+
+// Limit is the token bucket of a domain. Sites with different limits for the
+// same domain do not share the bucket. Fields that are not positive take the
+// value of defaultLimit.
+type Limit struct {
+	PerSecond float64
+	Burst     int
+}
+
+var defaultLimit = Limit{PerSecond: 3, Burst: 5}
+
+func (l Limit) orDefault() Limit {
+	if l.PerSecond <= 0 {
+		l.PerSecond = defaultLimit.PerSecond
+	}
+	if l.Burst <= 0 {
+		l.Burst = defaultLimit.Burst
+	}
+	return l
 }
 
 type RedisRateLimiter struct {
@@ -21,7 +41,10 @@ func NewRedisRateLimiter(rdb *redis.Client) *RedisRateLimiter {
 	return &RedisRateLimiter{rdb: rdb}
 }
 
-// tokenBucketScript uses Redis TIME to avoid clock drift between clients
+// tokenBucketScript takes a token, on credit if there is none, and returns the
+// microseconds until it is due. The debt queues the callers, so a token is
+// never left waiting for the next poll of one of them.
+// It uses Redis TIME to avoid clock drift between clients.
 const tokenBucketScript = `
 local key = KEYS[1]
 local rate = tonumber(ARGV[1])
@@ -43,50 +66,37 @@ end
 
 local delta = math.max(0, now-last_refreshed)
 local filled_tokens = math.min(capacity, last_tokens+(delta*rate))
-local allowed = filled_tokens >= requested
-local new_tokens = filled_tokens
-if allowed then
-  new_tokens = filled_tokens - requested
-end
+local new_tokens = filled_tokens - requested
 
 redis.call("hset", key, "tokens", new_tokens)
 redis.call("hset", key, "timestamp", now)
-redis.call("expire", key, math.ceil(capacity/rate)*2 + 5)
+redis.call("expire", key, math.ceil((capacity-new_tokens)/rate) + 5)
 
-if allowed then
-	return 1
-else
-	return 0
-end
+return math.ceil(math.max(0, -new_tokens) / rate * 1000000)
 `
 
-func (l *RedisRateLimiter) Wait(ctx context.Context, domain string) error {
-	rate := 3.0
-	capacity := 5.0
+func (l *RedisRateLimiter) Wait(ctx context.Context, domain string, limit Limit) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	start := time.Now()
+	limit = limit.orDefault()
 
 	key := fmt.Sprintf("rate_limit:domain:%s", domain)
-	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		
-		res, err := l.rdb.Eval(ctx, tokenBucketScript, []string{key}, rate, capacity, 1).Result()
-		if err != nil {
-			return fmt.Errorf("redis eval error: %w", err)
-		}
-
-		if allowed, ok := res.(int64); ok && allowed == 1 {
-			metrics.RateLimitWaitSeconds.WithLabelValues(metrics.BoundedDomain(domain)).Observe(time.Since(start).Seconds())
-			return nil
-		}
-		
-		// Espera e tenta novamente se não houver tokens (backoff curto)
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(150 * time.Millisecond):
-			// retry loop
-		}
+	if limit != defaultLimit {
+		key = fmt.Sprintf("%s:%g:%d", key, limit.PerSecond, limit.Burst)
 	}
+
+	waitMicros, err := l.rdb.Eval(ctx, tokenBucketScript, []string{key}, limit.PerSecond, limit.Burst, 1).Int64()
+	if err != nil {
+		return fmt.Errorf("redis eval error: %w", err)
+	}
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(time.Duration(waitMicros) * time.Microsecond):
+	}
+	metrics.RateLimitWaitSeconds.WithLabelValues(metrics.BoundedDomain(domain)).Observe(time.Since(start).Seconds())
+	return nil
 }

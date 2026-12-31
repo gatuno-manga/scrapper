@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"math/rand"
 	"net/http"
 	"net/url"
 	"strings"
@@ -26,6 +24,8 @@ type Scraper struct {
 	semaphore    ratelimit.Semaphore
 	flareSolverr *flaresolverr.Client
 
+	imageTransport *http.Transport
+
 	pageWorkLimit      time.Duration
 	chapterScriptLimit time.Duration
 }
@@ -37,6 +37,8 @@ func NewScraper(pool *BrowserPool, cacheMaxSize int64, limiter ratelimit.RateLim
 		limiter:      limiter,
 		semaphore:    semaphore,
 		flareSolverr: flareSolverr,
+
+		imageTransport: newImageTransport(),
 
 		pageWorkLimit:      5 * time.Minute,
 		chapterScriptLimit: time.Minute,
@@ -304,13 +306,7 @@ func (s *Scraper) ScrapeBatchImages(ctx context.Context, page playwright.Page, c
 		close(jobs)
 
 		var wg sync.WaitGroup
-		client := &http.Client{Timeout: 30 * time.Second}
-		if config.ProxyURL != "" {
-			transport := http.DefaultTransport.(*http.Transport).Clone()
-			transport.Proxy = func(*http.Request) (*url.URL, error) { return parseProxyURL(config.ProxyURL) }
-			defer transport.CloseIdleConnections()
-			client.Transport = transport
-		}
+		downloader := s.newImageDownloader(page, config)
 
 		for w := 0; w < numWorkers; w++ {
 			wg.Add(1)
@@ -332,117 +328,18 @@ func (s *Scraper) ScrapeBatchImages(ctx context.Context, page playwright.Page, c
 						domain = u.Host
 					}
 					
-					if err := s.limiter.Wait(ctx, domain); err != nil {
+					if err := s.limiter.Wait(ctx, domain, rateLimit(config)); err != nil {
 						results <- ImageResult{Index: j.index, Error: err}
 						continue
 					}
 					
-					jitter := time.Duration(200+rand.Intn(500)) * time.Millisecond
-					time.Sleep(jitter)
-
-					// 3. Use browser's APIRequest if page is provided (Bypasses CORS but keeps TLS/Cookies)
-					if page != nil {
-						// Merge headers
-						headers := make(map[string]string)
-						for k, v := range config.Headers {
-							headers[k] = v
-						}
-
-						// Crucial for bypassing hotlink protections
-						if _, ok := headers["Referer"]; !ok {
-							headers["Referer"] = page.URL()
-						}
-
-						resp, err := page.Context().Request().Get(j.url, playwright.APIRequestContextGetOptions{
-							Headers: headers,
-						})
-
-						if err == nil {
-							data, err := resp.Body()
-							if err == nil && resp.Status() == 200 {
-								results <- ImageResult{Index: j.index, Data: data}
-								continue // Success via browser APIRequest
-							}
-							obs.From(ctx).Warn("browser api request non-200", "status", resp.Status(), "url", j.url, "error", err)
-						} else {
-							obs.From(ctx).Warn("browser api request failed, falling back to http client", "url", j.url, "error", err)
-						}
+					if err := waitOrDone(ctx, downloadJitter(config)); err != nil {
+						results <- ImageResult{Index: j.index, Error: err}
+						continue
 					}
 
-					// 4. Fallback to direct download if browser APIRequest not available or failed
-					var data []byte
-					var dlErr error
-					var success bool
-					maxRetries := 3
-
-					for attempt := 0; attempt < maxRetries; attempt++ {
-						hReq, errReq := http.NewRequestWithContext(ctx, "GET", j.url, nil)
-						if errReq != nil {
-							dlErr = errReq
-							break
-						}
-
-						// Mimic browser headers more closely
-						for k, v := range config.Headers {
-							hReq.Header.Set(k, v)
-						}
-						if hReq.Header.Get("User-Agent") == "" {
-							hReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-						}
-						if hReq.Header.Get("Accept") == "" {
-							hReq.Header.Set("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
-						}
-						if hReq.Header.Get("Referer") == "" && page != nil {
-							hReq.Header.Set("Referer", page.URL())
-						}
-						hReq.Header.Set("Sec-Fetch-Dest", "image")
-						hReq.Header.Set("Sec-Fetch-Mode", "no-cors")
-						hReq.Header.Set("Sec-Fetch-Site", "same-origin")
-
-						// Sync cookies from browser context to http client
-						if page != nil {
-							cookies, _ := page.Context().Cookies()
-							for _, c := range cookies {
-								hReq.AddCookie(&http.Cookie{
-									Name:  c.Name,
-									Value: c.Value,
-								})
-							}
-						}
-
-						resp, errResp := client.Do(hReq)
-						if errResp != nil {
-							dlErr = errResp
-							// Wait before retry (Backoff)
-							time.Sleep(time.Duration(attempt+1) * time.Second)
-							continue
-						}
-
-						if resp.StatusCode == http.StatusOK {
-							data, dlErr = io.ReadAll(resp.Body)
-							resp.Body.Close()
-							if dlErr == nil {
-								success = true
-								break // Exit retry loop
-							}
-						} else if resp.StatusCode == 403 || resp.StatusCode == 429 {
-							// Rate limit or forbidden, wait longer
-							resp.Body.Close()
-							dlErr = fmt.Errorf("bad status: %d", resp.StatusCode)
-							time.Sleep(time.Duration((attempt+1)*2) * time.Second)
-							continue
-						} else {
-							resp.Body.Close()
-							dlErr = fmt.Errorf("bad status: %d", resp.StatusCode)
-							break // Other errors, don't retry
-						}
-					}
-
-					if success {
-						results <- ImageResult{Index: j.index, Data: data}
-					} else {
-						results <- ImageResult{Index: j.index, Error: dlErr}
-					}
+					data, err := downloader.download(ctx, j.url)
+					results <- ImageResult{Index: j.index, Data: data, Error: err}
 				}
 			}()
 		}
