@@ -4,9 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"math/rand"
-	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -25,6 +22,8 @@ type Scraper struct {
 	limiter      ratelimit.RateLimiter
 	semaphore    ratelimit.Semaphore
 	flareSolverr *flaresolverr.Client
+
+	imageTransports imageTransports
 
 	pageWorkLimit      time.Duration
 	chapterScriptLimit time.Duration
@@ -65,44 +64,39 @@ func extractDomain(targetUrl string) string {
 	return "global"
 }
 
+// DomainOf returns the domain whose slots a job for targetURL takes.
+func DomainOf(targetURL string) string {
+	return extractDomain(targetURL)
+}
+
+// TryReserveDomain takes a slot of the domain of targetURL, or returns false if
+// it has none free. Pass the slot to ScrapeChapter with WithDomainSlot.
+func (s *Scraper) TryReserveDomain(ctx context.Context, targetURL string, limit int) (release func(), ok bool, err error) {
+	return s.semaphore.TryAcquire(ctx, DomainOf(targetURL), limit)
+}
+
+type domainSlotKey struct{}
+
+// WithDomainSlot makes ScrapeChapter use, and release, a slot its caller already
+// has, instead of waiting for one.
+func WithDomainSlot(ctx context.Context, release func()) context.Context {
+	return context.WithValue(ctx, domainSlotKey{}, release)
+}
+
 type ImageResult struct {
 	Index int
 	Data  []byte
 	Error error
 }
 
-const aggressiveScrollJS = `
-async (options) => {
-	const { scrollPauseMs, stabilityChecks, imageSelector } = options;
-	
-	let lastCount = 0;
-	let sameCount = 0;
-	let maxAttempts = 30; 
-	
-	const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
-
-	for(let i=0; i < maxAttempts; i++) {
-		window.scrollTo(0, document.body.scrollHeight);
-		await sleep(scrollPauseMs);
-		
-		let currentCount = document.querySelectorAll(imageSelector).length;
-		if (currentCount > 0 && currentCount === lastCount) {
-			sameCount++;
-		} else if (currentCount > lastCount) {
-			sameCount = 0;
-			lastCount = currentCount;
-		}
-		
-		// If stabilized for the requested amount of checks, stop
-		if (currentCount > 0 && sameCount >= stabilityChecks) break;
-	}
-}
-`
-
 func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterRequest, config models.WebsiteConfig, timings *PhaseTimings) (string, []string, <-chan ImageResult, func(), error) {
 	domain := extractDomain(req.TargetURL)
 	semWaitStart := time.Now()
-	releaseSem, err := s.semaphore.Acquire(ctx, domain)
+	releaseSem, reserved := ctx.Value(domainSlotKey{}).(func())
+	var err error
+	if !reserved {
+		releaseSem, err = s.semaphore.Acquire(ctx, domain, config.ConcurrencyLimit)
+	}
 	if timings != nil {
 		timings.SemWaitMs = time.Since(semWaitStart).Milliseconds()
 	}
@@ -116,26 +110,25 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 		return "", nil, nil, func() {}, err
 	}
 
-	cleanup := func() {
-		s.pool.Release(bCtx)
-		releaseSem()
-	}
-
 	page, err := bCtx.NewPage()
 	if err != nil {
-		cleanup()
+		s.pool.Release(bCtx)
+		releaseSem()
 		return "", nil, nil, func() {}, err
 	}
 
 	pageWork := s.limitPageWork(ctx, bCtx, req.TargetURL)
+	// Playwright's calls ignore ctx, and a canceled job has little time left to
+	// give its slots back.
+	stopWatching := context.AfterFunc(ctx, func() { bCtx.Close() })
 
-	// Wrap cleanup to close page as well
-	origCleanup := cleanup
-	cleanup = func() {
+	cleanup := sync.OnceFunc(func() {
+		stopWatching()
 		pageWork.Stop()
 		page.Close()
-		origCleanup()
-	}
+		s.pool.Release(bCtx)
+		releaseSem()
+	})
 
 	if config.ChapterExtractScript != "" {
 		extractStart := time.Now()
@@ -148,12 +141,12 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 			return "", nil, nil, func() {}, err
 		}
 		pageWork.Stop()
-		return "", imageUrls, s.ScrapeBatchImages(ctx, page, config, imageUrls, nil), cleanup, nil
+		return "", imageUrls, cleanupWhenDone(s.ScrapeBatchImages(ctx, page, config, imageUrls, nil), cleanup), cleanup, nil
 	}
 
 	interceptedImages := &sync.Map{}
 	prepareStart := time.Now()
-	err = s.preparePage(ctx, page, bCtx, config, req.TargetURL, interceptedImages, timings)
+	activity, err := s.loadPage(ctx, page, bCtx, config, req.TargetURL, interceptedImages, timings, true)
 	if timings != nil {
 		// PrepareMs excludes NavMs (recorded inside preparePage) so the two
 		// phases sum to the actual wall time spent in preparePage, matching
@@ -170,6 +163,9 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 			cleanup()
 			return "", nil, nil, func() {}, err
 		}
+		// Drawing on a canvas changes nothing in the DOM, and a page captured
+		// too early is blank.
+		activity.untraceable.Store(true)
 	}
 
 	titleSelector := config.ChapterTitleSelector
@@ -195,11 +191,7 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 	}
 
 	scrollStart := time.Now()
-	_, err = page.Evaluate(aggressiveScrollJS, map[string]interface{}{
-		"scrollPauseMs":   1500,
-		"stabilityChecks": 3,
-		"imageSelector":   imagesSelector,
-	})
+	err = activity.scrollToEnd(ctx, page.Locator(imagesSelector))
 	if timings != nil {
 		timings.ScrollMs = time.Since(scrollStart).Milliseconds()
 	}
@@ -225,7 +217,7 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 		// is one per element even though none of them has a URL.
 		// A chapter has any number of elements, so the limit is for each of them.
 		restartLimit := func() { pageWork.Reset(s.pageWorkLimit) }
-		return scrapedTitle, make([]string, count), captureElements(ctx, imageLocators, count, restartLimit), cleanup, nil
+		return scrapedTitle, make([]string, count), cleanupWhenDone(captureElements(ctx, imageLocators, count, restartLimit), cleanup), cleanup, nil
 	}
 
 	extractStart := time.Now()
@@ -276,7 +268,23 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 	// The downloads need the context, but nothing from the page.
 	pageWork.Stop()
 	results := s.ScrapeBatchImages(ctx, page, config, imageUrls, interceptedImages)
-	return scrapedTitle, imageUrls, results, cleanup, nil
+	return scrapedTitle, imageUrls, cleanupWhenDone(results, cleanup), cleanup, nil
+}
+
+// cleanupWhenDone frees the browser context and the domain slot when the last
+// image is ready, while the caller may still have uploads to do. cleanup has to
+// be idempotent, since the caller calls it too: a second Release would free the
+// context of another job.
+func cleanupWhenDone(results <-chan ImageResult, cleanup func()) <-chan ImageResult {
+	out := make(chan ImageResult, cap(results))
+	go func() {
+		for r := range results {
+			out <- r
+		}
+		close(out)
+		cleanup()
+	}()
+	return out
 }
 
 func (s *Scraper) ScrapeBatchImages(ctx context.Context, page playwright.Page, config models.WebsiteConfig, imageUrls []string, interceptedImages *sync.Map) <-chan ImageResult {
@@ -304,13 +312,7 @@ func (s *Scraper) ScrapeBatchImages(ctx context.Context, page playwright.Page, c
 		close(jobs)
 
 		var wg sync.WaitGroup
-		client := &http.Client{Timeout: 30 * time.Second}
-		if config.ProxyURL != "" {
-			transport := http.DefaultTransport.(*http.Transport).Clone()
-			transport.Proxy = func(*http.Request) (*url.URL, error) { return parseProxyURL(config.ProxyURL) }
-			defer transport.CloseIdleConnections()
-			client.Transport = transport
-		}
+		downloader := s.newImageDownloader(page, config)
 
 		for w := 0; w < numWorkers; w++ {
 			wg.Add(1)
@@ -331,118 +333,19 @@ func (s *Scraper) ScrapeBatchImages(ctx context.Context, page playwright.Page, c
 					if u != nil && u.Host != "" {
 						domain = u.Host
 					}
-					
-					if err := s.limiter.Wait(ctx, domain); err != nil {
+
+					if err := s.limiter.Wait(ctx, domain, rateLimit(config)); err != nil {
 						results <- ImageResult{Index: j.index, Error: err}
 						continue
 					}
-					
-					jitter := time.Duration(200+rand.Intn(500)) * time.Millisecond
-					time.Sleep(jitter)
 
-					// 3. Use browser's APIRequest if page is provided (Bypasses CORS but keeps TLS/Cookies)
-					if page != nil {
-						// Merge headers
-						headers := make(map[string]string)
-						for k, v := range config.Headers {
-							headers[k] = v
-						}
-
-						// Crucial for bypassing hotlink protections
-						if _, ok := headers["Referer"]; !ok {
-							headers["Referer"] = page.URL()
-						}
-
-						resp, err := page.Context().Request().Get(j.url, playwright.APIRequestContextGetOptions{
-							Headers: headers,
-						})
-
-						if err == nil {
-							data, err := resp.Body()
-							if err == nil && resp.Status() == 200 {
-								results <- ImageResult{Index: j.index, Data: data}
-								continue // Success via browser APIRequest
-							}
-							obs.From(ctx).Warn("browser api request non-200", "status", resp.Status(), "url", j.url, "error", err)
-						} else {
-							obs.From(ctx).Warn("browser api request failed, falling back to http client", "url", j.url, "error", err)
-						}
+					if err := waitOrDone(ctx, downloadJitter(config)); err != nil {
+						results <- ImageResult{Index: j.index, Error: err}
+						continue
 					}
 
-					// 4. Fallback to direct download if browser APIRequest not available or failed
-					var data []byte
-					var dlErr error
-					var success bool
-					maxRetries := 3
-
-					for attempt := 0; attempt < maxRetries; attempt++ {
-						hReq, errReq := http.NewRequestWithContext(ctx, "GET", j.url, nil)
-						if errReq != nil {
-							dlErr = errReq
-							break
-						}
-
-						// Mimic browser headers more closely
-						for k, v := range config.Headers {
-							hReq.Header.Set(k, v)
-						}
-						if hReq.Header.Get("User-Agent") == "" {
-							hReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-						}
-						if hReq.Header.Get("Accept") == "" {
-							hReq.Header.Set("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
-						}
-						if hReq.Header.Get("Referer") == "" && page != nil {
-							hReq.Header.Set("Referer", page.URL())
-						}
-						hReq.Header.Set("Sec-Fetch-Dest", "image")
-						hReq.Header.Set("Sec-Fetch-Mode", "no-cors")
-						hReq.Header.Set("Sec-Fetch-Site", "same-origin")
-
-						// Sync cookies from browser context to http client
-						if page != nil {
-							cookies, _ := page.Context().Cookies()
-							for _, c := range cookies {
-								hReq.AddCookie(&http.Cookie{
-									Name:  c.Name,
-									Value: c.Value,
-								})
-							}
-						}
-
-						resp, errResp := client.Do(hReq)
-						if errResp != nil {
-							dlErr = errResp
-							// Wait before retry (Backoff)
-							time.Sleep(time.Duration(attempt+1) * time.Second)
-							continue
-						}
-
-						if resp.StatusCode == http.StatusOK {
-							data, dlErr = io.ReadAll(resp.Body)
-							resp.Body.Close()
-							if dlErr == nil {
-								success = true
-								break // Exit retry loop
-							}
-						} else if resp.StatusCode == 403 || resp.StatusCode == 429 {
-							// Rate limit or forbidden, wait longer
-							resp.Body.Close()
-							dlErr = fmt.Errorf("bad status: %d", resp.StatusCode)
-							time.Sleep(time.Duration((attempt+1)*2) * time.Second)
-							continue
-						} else {
-							resp.Body.Close()
-							dlErr = fmt.Errorf("bad status: %d", resp.StatusCode)
-							break // Other errors, don't retry
-						}
-					}
-
-					if success {
-						results <- ImageResult{Index: j.index, Data: data}
-					} else {
-						results <- ImageResult{Index: j.index, Error: dlErr}
-					}
+					data, err := downloader.download(ctx, j.url)
+					results <- ImageResult{Index: j.index, Data: data, Error: err}
 				}
 			}()
 		}
@@ -467,7 +370,7 @@ type bookScrapeInput struct {
 // script and returns a parsed ScrapingBookCompleted result.
 func (s *Scraper) scrapeBookPage(ctx context.Context, in bookScrapeInput) (models.ScrapingBookCompleted, error) {
 	domain := extractDomain(in.TargetURL)
-	releaseSem, err := s.semaphore.Acquire(ctx, domain)
+	releaseSem, err := s.semaphore.Acquire(ctx, domain, in.WebsiteConfig.ConcurrencyLimit)
 	if err != nil {
 		return models.ScrapingBookCompleted{}, err
 	}
@@ -486,18 +389,20 @@ func (s *Scraper) scrapeBookPage(ctx context.Context, in bookScrapeInput) (model
 	defer page.Close()
 	defer s.limitPageWork(ctx, bCtx, in.TargetURL).Stop()
 
-	if err := s.preparePage(ctx, page, bCtx, config, in.TargetURL, nil, nil); err != nil {
+	activity, err := s.loadPage(ctx, page, bCtx, config, in.TargetURL, nil, nil, true)
+	if err != nil {
 		return models.ScrapingBookCompleted{}, err
 	}
 
 	// Execute PosScript and allow DOM to settle
 	if in.WebsiteConfig.PosScript != "" {
 		page.Evaluate(in.WebsiteConfig.PosScript)
-		time.Sleep(2 * time.Second)
+		activity.restart()
+		activity.settle(ctx, 2*time.Second, extractQuiet)
 	}
 
 	// Final wait before extraction
-	time.Sleep(2 * time.Second)
+	activity.settle(ctx, 2*time.Second, extractQuiet)
 
 	if in.Script == "" {
 		return models.ScrapingBookCompleted{}, fmt.Errorf("extract script is empty")
@@ -586,7 +491,7 @@ func (s *Scraper) ScrapeNewBook(ctx context.Context, req models.ScrapingNewBookR
 
 func (s *Scraper) ScrapeCovers(ctx context.Context, req models.ScrapingCoversRequest, config models.WebsiteConfig) (<-chan ImageResult, func()) {
 	domain := extractDomain(req.TargetURL)
-	releaseSem, err := s.semaphore.Acquire(ctx, domain)
+	releaseSem, err := s.semaphore.Acquire(ctx, domain, config.ConcurrencyLimit)
 	if err != nil {
 		res := make(chan ImageResult, 1)
 		res <- ImageResult{Error: err}
@@ -632,11 +537,12 @@ func (s *Scraper) ScrapeCovers(ctx context.Context, req models.ScrapingCoversReq
 		imageUrls = append(imageUrls, c.URL)
 	}
 
-	return s.ScrapeBatchImages(ctx, page, config, imageUrls, interceptedImages), func() {
+	cleanup := sync.OnceFunc(func() {
 		page.Close()
 		s.pool.Release(bCtx)
 		releaseSem()
-	}
+	})
+	return cleanupWhenDone(s.ScrapeBatchImages(ctx, page, config, imageUrls, interceptedImages), cleanup), cleanup
 }
 
 func (s *Scraper) ScrapeImages(ctx context.Context, req models.ScrapingImagesRequest, config models.WebsiteConfig) (<-chan ImageResult, func()) {
@@ -645,7 +551,7 @@ func (s *Scraper) ScrapeImages(ctx context.Context, req models.ScrapingImagesReq
 		targetURL = req.ImageURLs[0]
 	}
 	domain := extractDomain(targetURL)
-	releaseSem, err := s.semaphore.Acquire(ctx, domain)
+	releaseSem, err := s.semaphore.Acquire(ctx, domain, config.ConcurrencyLimit)
 	if err != nil {
 		res := make(chan ImageResult, 1)
 		res <- ImageResult{Error: err}
@@ -686,16 +592,17 @@ func (s *Scraper) ScrapeImages(ctx context.Context, req models.ScrapingImagesReq
 		return res, func() {}
 	}
 
-	return s.ScrapeBatchImages(ctx, page, config, req.ImageURLs, interceptedImages), func() {
+	cleanup := sync.OnceFunc(func() {
 		page.Close()
 		s.pool.Release(bCtx)
 		releaseSem()
-	}
+	})
+	return cleanupWhenDone(s.ScrapeBatchImages(ctx, page, config, req.ImageURLs, interceptedImages), cleanup), cleanup
 }
 
 func (s *Scraper) ExecuteTestScript(ctx context.Context, req models.ScrapingTestRequest) (interface{}, error) {
 	domain := extractDomain(req.TargetURL)
-	releaseSem, err := s.semaphore.Acquire(ctx, domain)
+	releaseSem, err := s.semaphore.Acquire(ctx, domain, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -776,6 +683,20 @@ func applySiteIdentity(ctx context.Context, page playwright.Page, bCtx playwrigh
 }
 
 func (s *Scraper) preparePage(ctx context.Context, page playwright.Page, bCtx playwright.BrowserContext, config models.WebsiteConfig, targetURL string, interceptedImages *sync.Map, timings *PhaseTimings) error {
+	// Without interception, the images of a covers or images job come from the
+	// URLs in its request, whatever the page loads.
+	scroll := interceptedImages == nil || config.UseNetworkInterception
+	activity, err := s.loadPage(ctx, page, bCtx, config, targetURL, interceptedImages, timings, scroll)
+	if err != nil {
+		return err
+	}
+	activity.settle(ctx, 0, extractQuiet)
+	return nil
+}
+
+func (s *Scraper) loadPage(ctx context.Context, page playwright.Page, bCtx playwright.BrowserContext, config models.WebsiteConfig, targetURL string, interceptedImages *sync.Map, timings *PhaseTimings, scroll bool) (*pageActivity, error) {
+	activity := trackActivity(ctx, page)
+
 	// Add console listener with noise filtering
 	page.On("console", func(msg playwright.ConsoleMessage) {
 		text := msg.Text()
@@ -792,7 +713,10 @@ func (s *Scraper) preparePage(ctx context.Context, page playwright.Page, bCtx pl
 	// Network Interception
 	if config.UseNetworkInterception && interceptedImages != nil {
 		page.On("response", func(resp playwright.Response) {
+			// Until its body is stored, the image would be downloaded again.
+			activity.inFlight.Add(1)
 			go func(r playwright.Response) {
+				defer activity.inFlight.Add(-1)
 				if r.Request().ResourceType() == "image" && r.Status() == 200 {
 					body, err := r.Body()
 					if err == nil {
@@ -858,7 +782,7 @@ func (s *Scraper) preparePage(ctx context.Context, page playwright.Page, bCtx pl
 	}
 	if err != nil {
 		obs.From(ctx).Error("navigation failed", "target_url", targetURL, "error", err)
-		return err
+		return nil, err
 	}
 	obs.From(ctx).Info("navigation completed", "target_url", targetURL)
 
@@ -887,7 +811,9 @@ func (s *Scraper) preparePage(ctx context.Context, page playwright.Page, bCtx pl
 
 	if config.CloudflareBypass {
 		obs.From(ctx).Info("cloudflare bypass enabled, waiting 5s", "target_url", targetURL)
-		time.Sleep(5 * time.Second)
+		if err := waitOrDone(ctx, 5*time.Second); err != nil {
+			return nil, err
+		}
 	}
 
 	// Handle age confirmation popup for SPAs if script is provided
@@ -897,11 +823,17 @@ func (s *Scraper) preparePage(ctx context.Context, page playwright.Page, bCtx pl
 			obs.From(ctx).Warn("prescript execution failed", "target_url", targetURL, "error", err)
 		}
 		// Wait for DOM to react (critical for SPAs)
-		time.Sleep(5 * time.Second)
+		activity.restart()
+		activity.settle(ctx, 5*time.Second, settleQuiet)
 	} else {
 		// Default wait for SPAs
-		obs.From(ctx).Info("waiting 3s for spa/js initialization", "target_url", targetURL)
-		time.Sleep(3 * time.Second)
+		obs.From(ctx).Info("waiting for spa/js initialization", "target_url", targetURL)
+		activity.settle(ctx, 3*time.Second, settleQuiet)
+	}
+
+	if !scroll {
+		activity.settle(ctx, 2*time.Second, settleQuiet)
+		return activity, nil
 	}
 
 	// Basic scroll to trigger lazy-loading
@@ -909,11 +841,11 @@ func (s *Scraper) preparePage(ctx context.Context, page playwright.Page, bCtx pl
 	if _, err := page.Evaluate(`window.scrollTo(0, document.body.scrollHeight/2)`); err != nil {
 		obs.From(ctx).Warn("scroll (half) failed", "target_url", targetURL, "error", err)
 	}
-	time.Sleep(1 * time.Second)
+	activity.settle(ctx, time.Second, settleQuiet)
 	if _, err := page.Evaluate(`window.scrollTo(0, document.body.scrollHeight)`); err != nil {
 		obs.From(ctx).Warn("scroll (full) failed", "target_url", targetURL, "error", err)
 	}
-	time.Sleep(1 * time.Second)
+	activity.settle(ctx, time.Second, settleQuiet)
 
-	return nil
+	return activity, nil
 }

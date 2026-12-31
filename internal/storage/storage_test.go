@@ -2,9 +2,12 @@ package storage
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -44,5 +47,44 @@ func TestS3Client_UploadSetsTheContentTypeOfTheImage(t *testing.T) {
 				t.Errorf("Content-Type = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+// The uploads of a job run at the same time, so the first ones all find that
+// the bucket is missing.
+func TestS3Client_ConcurrentUploadsCreateTheBucket(t *testing.T) {
+	const uploads = 4
+	var checks sync.WaitGroup
+	checks.Add(uploads)
+	var created atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bucketRequest := strings.Trim(r.URL.Path, "/") == "books"
+		switch {
+		case r.Method == http.MethodHead:
+			checks.Done()
+			checks.Wait()
+			w.WriteHeader(http.StatusNotFound)
+		case bucketRequest && created.Swap(true):
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprint(w, `<Error><Code>BucketAlreadyOwnedByYou</Code></Error>`)
+		}
+	}))
+	defer ts.Close()
+	client, err := NewS3Client(strings.TrimPrefix(ts.URL, "http://"), "key", "secret", "us-east-1", false)
+	if err != nil {
+		t.Fatalf("NewS3Client: %v", err)
+	}
+
+	errs := make(chan error, uploads)
+	for i := range uploads {
+		go func() {
+			_, err := client.Upload(context.Background(), "books", fmt.Sprintf("%d.jpg", i), []byte("image"))
+			errs <- err
+		}()
+	}
+	for range uploads {
+		if err := <-errs; err != nil {
+			t.Errorf("Upload: %v", err)
+		}
 	}
 }

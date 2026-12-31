@@ -2,10 +2,13 @@ package kafka
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"testing"
+	"time"
 
 	segmentiokafka "github.com/segmentio/kafka-go"
+	"github.com/segmentio/kafka-go/protocol/metadata"
 	"github.com/segmentio/kafka-go/protocol/produce"
 )
 
@@ -127,5 +130,55 @@ func TestNewMessage_ExposesHeaders(t *testing.T) {
 
 	if string(msg.Headers["id"]) != "abc" {
 		t.Fatalf("headers = %v", msg.Headers)
+	}
+}
+
+// instantBroker acknowledges every produce request without delay.
+type instantBroker struct{}
+
+func (instantBroker) RoundTrip(_ context.Context, _ net.Addr, req segmentiokafka.Request) (segmentiokafka.Response, error) {
+	switch r := req.(type) {
+	case *metadata.Request:
+		return &metadata.Response{Topics: []metadata.ResponseTopic{{
+			Name:       r.TopicNames[0],
+			Partitions: []metadata.ResponsePartition{{PartitionIndex: 0}},
+		}}}, nil
+	case *produce.Request:
+		return &produce.Response{Topics: []produce.ResponseTopic{{
+			Topic:      r.Topics[0].Topic,
+			Partitions: []produce.ResponsePartition{{Partition: r.Topics[0].Partitions[0].Partition}},
+		}}}, nil
+	default:
+		return nil, fmt.Errorf("unexpected request %T", req)
+	}
+}
+
+// Handlers publish one message per image and wait for each one, so any time the
+// writer spends waiting for a batch to fill is paid once per image.
+func TestProducer_SequentialPublishesDoNotWaitForABatchToFill(t *testing.T) {
+	p := NewProducer([]string{"localhost:9092"}, 10, 1, false)
+	defer p.Close()
+	p.writer.Transport = instantBroker{}
+
+	const publishes = 5
+	start := time.Now()
+	for i := 0; i < publishes; i++ {
+		if err := p.Publish(context.Background(), "scraping.test", i); err != nil {
+			t.Fatalf("Publish %d: %v", i, err)
+		}
+	}
+	elapsed := time.Since(start)
+	t.Logf("%d sequential publishes took %s", publishes, elapsed)
+	if elapsed > time.Second {
+		t.Errorf("%d sequential publishes took %s, want under 1s", publishes, elapsed)
+	}
+}
+
+// Offsets are committed by position, so a lost one would skip messages.
+func TestNewMessage_ExposesThePosition(t *testing.T) {
+	msg := newMessage(segmentiokafka.Message{Partition: 2, Offset: 7})
+
+	if msg.Partition != 2 || msg.Offset != 7 {
+		t.Fatalf("position = %d/%d, want 2/7", msg.Partition, msg.Offset)
 	}
 }

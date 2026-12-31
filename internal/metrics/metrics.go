@@ -24,7 +24,7 @@ var (
 	JobDurationSeconds = promauto.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "scraper_job_duration_seconds",
 		Help:    "End-to-end job duration, by topic.",
-		Buckets: prometheus.DefBuckets,
+		Buckets: phaseBuckets,
 	}, []string{"topic"})
 
 	// PhaseDurationSeconds is fed from scraper.PhaseTimings (OBS-05) and only

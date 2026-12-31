@@ -29,7 +29,7 @@ O Gatuno Scraper é o serviço do Gatuno que coleta as obras nos sites de origem
 
 - **Pedidos:** capítulo, obra nova, atualização de obra, capas, imagens avulsas e script de teste, cada um com o seu tópico e o seu consumer group.
 - **Navegação:** scripts antes e depois do carregamento, cookies, `localStorage` e `sessionStorage` injetados, filtros de URL e interceptação de rede para reaproveitar as imagens que o navegador já baixou, com cache limitado por `CACHE_MAX_SIZE_MB`. Nos sites com `useScreenshotMode`, cada elemento do seletor de imagens é capturado como PNG, para páginas desenhadas em `<canvas>`.
-- **Concorrência:** rate limit e semáforo distribuídos no Redis, com no máximo dois navegadores por domínio, e pool de contextos do navegador limitado por `BROWSER_POOL_SIZE`.
+- **Concorrência:** até `CHAPTER_WORKERS` capítulos ao mesmo tempo, e um site com até 2000 capítulos na fila não atrasa os outros. Rate limit e semáforo distribuídos no Redis, com no máximo `concurrencyLimit` navegadores por domínio (dois, se o site não definir), e pool de contextos do navegador limitado por `BROWSER_POOL_SIZE`.
 - **Imagens:** cada imagem vai para o bucket indicado no pedido, com um ID UUIDv7, e gera um pedido em `image.processing.requested` para o [Gatuno File Processor](https://github.com/gatuno-manga/file-processor) gravar a versão processada no bucket `PROCESSED_IMAGES_BUCKET`.
 - **Operação:** mensagens inválidas vão para a dead-letter queue com o payload redigido, o encerramento espera os jobs em andamento, os logs são estruturados e um servidor de operação expõe health checks, métricas Prometheus e pprof opcional.
 
@@ -147,6 +147,19 @@ async ({ targetUrl }) => {
 
 Para experimentar sem o resto do sistema, use o modo `json` da CLI com o script em `websiteConfig.chapterExtractScript`.
 
+# 🖼️ Download das Imagens
+
+Cada site pode ajustar o download das suas imagens com estes campos opcionais da configuração. Sem eles, ou com um valor fora do intervalo, vale o padrão:
+
+| Campo | Descrição | Padrão |
+| :--- | :--- | :--- |
+| `rateLimitPerSecond` | Imagens por segundo em cada domínio, somando todas as instâncias. Maior que `0`. | `3` |
+| `rateLimitBurst` | Imagens que podem sair de uma vez antes de esse ritmo valer. Maior que `0`. | `5` |
+| `downloadJitterMs` | Maior espera aleatória antes de cada imagem, em ms; `0` tira a espera. | entre 200 e 700 ms |
+| `useDirectImageDownload` | Baixa as imagens direto pelo Go, com os headers, os cookies e o proxy do site, sem passar pelo Playwright. Na primeira falha, o resto do capítulo volta para o Playwright. É ignorado com `useFlareSolverr` ou `cloudflareBypass`. | `false` |
+
+Cada capítulo baixa até 5 imagens ao mesmo tempo. Dois sites com limites diferentes no mesmo domínio não dividem o limite: os ritmos se somam.
+
 # 🩺 Health, métricas e profiling
 
 O serviço sempre sobe um servidor HTTP de operação ao lado dos consumers do Kafka, em `OPS_ADDR` (`:6060` por padrão):
@@ -186,15 +199,17 @@ go tool pprof -http=:8080 http://localhost:6060/debug/pprof/heap
 | `REDIS_PORT` | Porta do Redis. | `6379` |
 | `REDIS_PASSWORD` | Senha do Redis. | - |
 | `BROWSER_URL` | WebSocket do Browserless. Vazio, o serviço abre um Chromium local. | - |
-| `BROWSER_POOL_SIZE` | Contextos de navegador simultâneos. Mínimo `1`. | `2` |
+| `BROWSER_POOL_SIZE` | Contextos de navegador simultâneos, somando todos os tipos de pedido. Mínimo `1`. | `2` |
+| `CHAPTER_WORKERS` | Capítulos processados ao mesmo tempo. O contexto do navegador é liberado antes do fim dos uploads, então um valor pouco acima de `BROWSER_POOL_SIZE` ainda ajuda; muito acima, os capítulos só esperam por um contexto. As imagens de cada capítulo ficam na memória até o upload. Mínimo `1`. | `4` |
 | `CACHE_MAX_SIZE_MB` | Limite do cache de imagens interceptadas, em MB. Mínimo `1`. | `100` |
+| `UPLOAD_CONCURRENCY` | Uploads simultâneos para o armazenamento em cada job de capítulo, capas ou imagens. Mínimo `1`. | `4` |
 | `FLARESOLVERR_URL` | Endereço do FlareSolverr, usado nos sites com `useFlareSolverr`. Se ele falhar, o job segue sem ele e registra um aviso. O mesmo vale para sites cujo `proxyUrl` tem usuário e senha: o FlareSolverr às vezes ignora esse proxy e acessa o site direto. | `http://localhost:8191` |
 | `PLAYWRIGHT_DRIVER_PATH` | Diretório de um driver do Playwright já baixado, para não baixar de novo. A imagem de produção define esse valor. | - |
 | `LOG_LEVEL` | Nível de log: `debug`, `info`, `warn` ou `error`. | `info` |
 | `LOG_FORMAT` | Formato do log: `json` ou `text`. | `json` |
 | `OPS_ADDR` | Endereço do servidor de operação. | `:6060` |
 | `PPROF_ENABLED` | Com `true`, expõe o pprof no servidor de operação. | `false` |
-| `SHUTDOWN_GRACE_PERIOD` | Tempo máximo de espera pelos jobs em andamento no encerramento, como `30s`. Mínimo `1s`. | `30s` |
+| `SHUTDOWN_GRACE_PERIOD` | Tempo máximo de espera pelos jobs em andamento no encerramento, como `30s`. Os capítulos que já abriram o navegador podem terminar nesse prazo; os demais são refeitos na próxima execução. O processo pode levar mais 5s para sair, então o prazo de parada do contêiner precisa ser maior que a soma dos dois. Mínimo `1s`. | `30s` |
 
 ### Tópicos Kafka
 
@@ -228,6 +243,8 @@ Os eventos de falha trazem o motivo em `error` e o detalhe em `message`:
 | `scraping.covers.failed` | `SCRAPE_FAILED` | Nenhuma das capas pedidas foi gravada. Com parte delas, sai `scraping.covers.completed` com as que deram certo. |
 | `scraping.covers.failed` | `CONFIG_UNAVAILABLE` | A configuração do site não pôde ser lida. O pedido também vai para a DLQ. |
 
+- **Ordem dos capítulos:** os capítulos terminam fora de ordem, mas o offset só avança até o mais antigo ainda em andamento. Um capítulo já respondido que o Kafka entregue de novo, depois de um reinício ou de um rebalanceamento, é ignorado: o `jobId` fica 7 dias no Redis, em `scraper:chapter:answered:<jobId>`.
+- **Mais de uma réplica:** cada partição de `scraping.chapter.requested` é lida por uma só réplica. Para dividir os capítulos entre `N` réplicas, crie ao menos `N` partições e publique com `chapterId` como chave. Com `websiteId`, um site grande ocuparia uma única réplica. O limite por domínio vale para a soma das réplicas.
 - **Site não cadastrado:** pedidos de capas e de imagens avulsas sem `websiteId` nem `websiteConfig` rodam com uma configuração vazia. Os demais pedidos vão para a DLQ.
 - **Imagens avulsas:** `scraping.images.completed` repete o `source` e o `format` do pedido. Sem `source`, vale `CHAPTER`.
 - **Script de teste:** o pedido em `scraping.test` segue o request-reply do cliente Kafka do NestJS. A resposta vai para o tópico e a partição dos headers `kafka_replyTopic` e `kafka_replyPartition`, com o mesmo `kafka_correlationId`: o valor é o resultado do script em JSON, ou o erro vem no header `kafka_nest-err`. Sem esses headers, o resultado só vai para o log. Com `context` igual a `PAGES`, o script é testado como um `chapterExtractScript`, com os `headers` do pedido; com outro valor, ele roda na página aberta.
