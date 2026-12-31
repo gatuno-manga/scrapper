@@ -290,7 +290,7 @@ func TestHandleChapterRequests_ParallelReadAheadIsBounded(t *testing.T) {
 		}
 		return nil
 	})
-	window := testConfig.ChapterWorkers * chapterReadAhead
+	window := chapterReadAhead
 	messages := []kafka.Message{chapterMessage("a.test", "stuck", 1)}
 	messages = append(messages, slices.Repeat([]kafka.Message{chapterMessage("b.test", "b", 0)}, 2*window)...)
 
@@ -450,5 +450,49 @@ func TestOffsetTracker_KeepsPartitionsApart(t *testing.T) {
 	}
 	if tracker.pending != 1 {
 		t.Errorf("pending = %d, want 1", tracker.pending)
+	}
+}
+
+// Chapters that finished ahead of an older one are not committed, so Kafka
+// delivers them again after a restart.
+func TestHandleChapterRequests_AnsweredChapterDoesNotRunAgain(t *testing.T) {
+	server := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { rdb.Close() })
+	message := func(jobID string) kafka.Message {
+		return kafka.Message{Value: fmt.Appendf(nil,
+			`{"jobId":%q,"chapterId":"c","targetUrl":"https://a.test/c","websiteConfig":{},"uploadTarget":{"bucket":"processing"}}`, jobID)}
+	}
+
+	for _, run := range []struct {
+		jobID string
+		want  int
+	}{{"first", 1}, {"first", 0}, {"asked again", 1}} {
+		engine := newSiteScraper(func(context.Context, string) error { return nil })
+		consumer, _, stop := startChapterHandler(t, engine, rdb, testConfig, message(run.jobID))
+		eventually(t, "the commit", func() bool { _, offsets := consumer.state(); return len(offsets) == 1 })
+		stop()
+		if got := len(engine.startedChapters()); got != run.want {
+			t.Errorf("job %q ran %d times, want %d", run.jobID, got, run.want)
+		}
+	}
+}
+
+func TestHandleChapterRequests_ReleasesAChapterWithAnUnreadableConfig(t *testing.T) {
+	const key = "lock:scraping:chapter:c"
+	server := miniredis.RunT(t)
+	server.Set(key, "job")
+	rdb := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { rdb.Close() })
+	engine := newSiteScraper(func(context.Context, string) error { return nil })
+
+	consumer, producer, stop := startChapterHandler(t, engine, rdb, testConfig,
+		kafka.Message{Value: []byte(`{"websiteConfig":{"rateLimitPerSecond":"5.00"},"chapterId":"c"}`)})
+	eventually(t, "the commit", func() bool { _, offsets := consumer.state(); return len(offsets) == 1 })
+	stop()
+
+	assertTopics(t, producer, "dlq")
+	if server.Exists(key) {
+		t.Error("the API would wait for days before asking for the chapter again")
 	}
 }

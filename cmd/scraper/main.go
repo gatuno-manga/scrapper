@@ -140,10 +140,14 @@ func main() {
 	select {
 	case <-drained:
 		slog.Info("all handlers drained cleanly")
-	case <-time.After(cfg.ShutdownGracePeriod):
+	case <-time.After(cfg.ShutdownGracePeriod + shutdownCleanupMargin):
 		slog.Warn("shutdown grace period exceeded, forcing exit", "grace_period", cfg.ShutdownGracePeriod)
 	}
 }
+
+// shutdownCleanupMargin is for the jobs canceled at the end of the grace period
+// to give back their domain slots, which would stay taken for minutes.
+const shutdownCleanupMargin = 5 * time.Second
 
 // publishOrLog publishes a message to a Kafka topic and logs a critical error
 // if delivery fails. Call sites must NOT silently discard the error.
@@ -301,7 +305,9 @@ func handleChapterRequests(ctx context.Context, consumer kafka.MessageConsumer, 
 
 			answered := false
 			defer func() {
-				if !answered && jobCtx.Err() != nil {
+				if answered {
+					markAnswered(jobCtx, rdb, req.JobID)
+				} else if jobCtx.Err() != nil {
 					job.interrupted = true
 				}
 				// The API keeps waiting for a chapter that will run again.

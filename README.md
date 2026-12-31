@@ -29,7 +29,7 @@ O Gatuno Scraper é o serviço do Gatuno que coleta as obras nos sites de origem
 
 - **Pedidos:** capítulo, obra nova, atualização de obra, capas, imagens avulsas e script de teste, cada um com o seu tópico e o seu consumer group.
 - **Navegação:** scripts antes e depois do carregamento, cookies, `localStorage` e `sessionStorage` injetados, filtros de URL e interceptação de rede para reaproveitar as imagens que o navegador já baixou, com cache limitado por `CACHE_MAX_SIZE_MB`. Nos sites com `useScreenshotMode`, cada elemento do seletor de imagens é capturado como PNG, para páginas desenhadas em `<canvas>`.
-- **Concorrência:** até `CHAPTER_WORKERS` capítulos ao mesmo tempo, e um site com a fila cheia não atrasa os outros. Rate limit e semáforo distribuídos no Redis, com no máximo `concurrencyLimit` navegadores por domínio (dois, se o site não definir), e pool de contextos do navegador limitado por `BROWSER_POOL_SIZE`.
+- **Concorrência:** até `CHAPTER_WORKERS` capítulos ao mesmo tempo, e um site com até 2000 capítulos na fila não atrasa os outros. Rate limit e semáforo distribuídos no Redis, com no máximo `concurrencyLimit` navegadores por domínio (dois, se o site não definir), e pool de contextos do navegador limitado por `BROWSER_POOL_SIZE`.
 - **Imagens:** cada imagem vai para o bucket indicado no pedido, com um ID UUIDv7, e gera um pedido em `image.processing.requested` para o [Gatuno File Processor](https://github.com/gatuno-manga/file-processor) gravar a versão processada no bucket `PROCESSED_IMAGES_BUCKET`.
 - **Operação:** mensagens inválidas vão para a dead-letter queue com o payload redigido, o encerramento espera os jobs em andamento, os logs são estruturados e um servidor de operação expõe health checks, métricas Prometheus e pprof opcional.
 
@@ -209,7 +209,7 @@ go tool pprof -http=:8080 http://localhost:6060/debug/pprof/heap
 | `LOG_FORMAT` | Formato do log: `json` ou `text`. | `json` |
 | `OPS_ADDR` | Endereço do servidor de operação. | `:6060` |
 | `PPROF_ENABLED` | Com `true`, expõe o pprof no servidor de operação. | `false` |
-| `SHUTDOWN_GRACE_PERIOD` | Tempo máximo de espera pelos jobs em andamento no encerramento, como `30s`. Os capítulos que já abriram o navegador podem terminar nesse prazo; os demais são refeitos na próxima execução. Mínimo `1s`. | `30s` |
+| `SHUTDOWN_GRACE_PERIOD` | Tempo máximo de espera pelos jobs em andamento no encerramento, como `30s`. Os capítulos que já abriram o navegador podem terminar nesse prazo; os demais são refeitos na próxima execução. O processo pode levar mais 5s para sair, então o prazo de parada do contêiner precisa ser maior que a soma dos dois. Mínimo `1s`. | `30s` |
 
 ### Tópicos Kafka
 
@@ -243,7 +243,7 @@ Os eventos de falha trazem o motivo em `error` e o detalhe em `message`:
 | `scraping.covers.failed` | `SCRAPE_FAILED` | Nenhuma das capas pedidas foi gravada. Com parte delas, sai `scraping.covers.completed` com as que deram certo. |
 | `scraping.covers.failed` | `CONFIG_UNAVAILABLE` | A configuração do site não pôde ser lida. O pedido também vai para a DLQ. |
 
-- **Ordem dos capítulos:** os capítulos terminam fora de ordem, mas o offset só avança até o mais antigo ainda em andamento. Depois de uma queda ou de um rebalanceamento, até `16 × CHAPTER_WORKERS` capítulos podem ser refeitos.
+- **Ordem dos capítulos:** os capítulos terminam fora de ordem, mas o offset só avança até o mais antigo ainda em andamento. Um capítulo já respondido que o Kafka entregue de novo, depois de um reinício ou de um rebalanceamento, é ignorado: o `jobId` fica 24 h no Redis, em `scraper:chapter:answered:<jobId>`.
 - **Mais de uma réplica:** cada partição de `scraping.chapter.requested` é lida por uma só réplica. Para dividir os capítulos entre `N` réplicas, crie ao menos `N` partições e publique com `chapterId` como chave. Com `websiteId`, um site grande ocuparia uma única réplica. O limite por domínio vale para a soma das réplicas.
 - **Site não cadastrado:** pedidos de capas e de imagens avulsas sem `websiteId` nem `websiteConfig` rodam com uma configuração vazia. Os demais pedidos vão para a DLQ.
 - **Imagens avulsas:** `scraping.images.completed` repete o `source` e o `format` do pedido. Sem `source`, vale `CHAPTER`.

@@ -29,7 +29,7 @@ Gatuno Scraper is the Gatuno service that collects titles from their source webs
 
 - **Requests:** chapter, new title, title update, covers, standalone images and test script, each with its own topic and consumer group.
 - **Browsing:** scripts before and after page load, injected cookies, `localStorage` and `sessionStorage`, URL filters, and network interception to reuse the images the browser has already downloaded, with a cache bounded by `CACHE_MAX_SIZE_MB`. On websites with `useScreenshotMode`, each element matched by the image selector is captured as a PNG, for pages drawn on `<canvas>`.
-- **Concurrency:** up to `CHAPTER_WORKERS` chapters at once, and a website with a long queue does not delay the others. Rate limiting and a semaphore distributed over Redis, with at most `concurrencyLimit` browsers per domain (two, if the website does not set it), and a browser context pool bounded by `BROWSER_POOL_SIZE`.
+- **Concurrency:** up to `CHAPTER_WORKERS` chapters at once, and a website with up to 2000 chapters queued does not delay the others. Rate limiting and a semaphore distributed over Redis, with at most `concurrencyLimit` browsers per domain (two, if the website does not set it), and a browser context pool bounded by `BROWSER_POOL_SIZE`.
 - **Images:** each image goes to the bucket named in the request, with a UUIDv7 ID, and triggers a request on `image.processing.requested` for [Gatuno File Processor](https://github.com/gatuno-manga/file-processor) to write the processed version to the `PROCESSED_IMAGES_BUCKET` bucket.
 - **Operations:** invalid messages go to the dead-letter queue with a redacted payload, shutdown waits for in-flight jobs, logs are structured, and an ops server exposes health checks, Prometheus metrics and optional pprof.
 
@@ -209,7 +209,7 @@ go tool pprof -http=:8080 http://localhost:6060/debug/pprof/heap
 | `LOG_FORMAT` | Log format: `json` or `text`. | `json` |
 | `OPS_ADDR` | Ops server address. | `:6060` |
 | `PPROF_ENABLED` | With `true`, exposes pprof on the ops server. | `false` |
-| `SHUTDOWN_GRACE_PERIOD` | Maximum wait for in-flight jobs on shutdown, such as `30s`. Chapters that already have a browser can finish within it; the others run again on the next start. Minimum `1s`. | `30s` |
+| `SHUTDOWN_GRACE_PERIOD` | Maximum wait for in-flight jobs on shutdown, such as `30s`. Chapters that already have a browser can finish within it; the others run again on the next start. The process may take 5s more to exit, so the container's stop timeout must be longer than both. Minimum `1s`. | `30s` |
 
 ### Kafka Topics
 
@@ -243,7 +243,7 @@ Failure events carry the reason in `error` and the detail in `message`:
 | `scraping.covers.failed` | `SCRAPE_FAILED` | None of the requested covers was stored. With some of them, `scraping.covers.completed` is published with the ones that worked. |
 | `scraping.covers.failed` | `CONFIG_UNAVAILABLE` | The website configuration could not be read. The request also goes to the DLQ. |
 
-- **Chapter order:** chapters finish out of order, but the offset only advances up to the oldest one still running. After a crash or a rebalance, up to `16 × CHAPTER_WORKERS` chapters may run again.
+- **Chapter order:** chapters finish out of order, but the offset only advances up to the oldest one still running. A chapter already answered that Kafka delivers again, after a restart or a rebalance, is skipped: its `jobId` stays in Redis for 24 h, in `scraper:chapter:answered:<jobId>`.
 - **More than one replica:** each partition of `scraping.chapter.requested` is read by a single replica. To split the chapters among `N` replicas, create at least `N` partitions and publish with `chapterId` as the key. With `websiteId`, a large website would use a single replica. The limit per domain applies to all the replicas together.
 - **Unregistered website:** cover and standalone image requests with neither `websiteId` nor `websiteConfig` run with an empty configuration. The other requests go to the DLQ.
 - **Standalone images:** `scraping.images.completed` repeats the `source` and `format` of the request. Without `source`, it is `CHAPTER`.

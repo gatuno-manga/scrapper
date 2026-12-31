@@ -16,10 +16,34 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// chapterReadAhead is how many uncommitted chapters there may be for each
-// worker. More of them let a site overtake a longer run of another one, but
-// they are also the chapters that a crash can repeat.
-const chapterReadAhead = 16
+// chapterReadAhead is how many uncommitted chapters there may be. A site can
+// only overtake a run of another one that is shorter than this.
+const chapterReadAhead = 2000
+
+// answeredTTL only has to outlast the time a chapter waits for its offset to be
+// committed, behind older ones.
+const answeredTTL = 24 * time.Hour
+
+func answeredKey(jobID string) string { return "scraper:chapter:answered:" + jobID }
+
+// markAnswered keeps a chapter from running again when Kafka delivers it once
+// more, which a restart does to every chapter that finished before an older one.
+func markAnswered(ctx context.Context, rdb *redis.Client, jobID string) {
+	if jobID == "" {
+		return
+	}
+	if err := rdb.Set(context.WithoutCancel(ctx), answeredKey(jobID), 1, answeredTTL).Err(); err != nil {
+		obs.From(ctx).Warn("failed to mark chapter as answered", "error", err)
+	}
+}
+
+func wasAnswered(ctx context.Context, rdb *redis.Client, jobID string) bool {
+	if jobID == "" {
+		return false
+	}
+	n, err := rdb.Exists(ctx, answeredKey(jobID)).Result()
+	return err == nil && n > 0
+}
 
 // domainRetryInterval is how often a full domain is tried again. It only
 // matters for the slots held outside the dispatcher, by the other handlers or
@@ -92,7 +116,7 @@ func (d *chapterDispatcher) run(ctx context.Context) {
 	for ctx.Err() == nil {
 		retry := d.startReady(ctx, jobsCtx)
 
-		if !fetching && d.offsets.pending < d.cfg.ChapterWorkers*chapterReadAhead {
+		if !fetching && d.offsets.pending < chapterReadAhead {
 			fetching = true
 			go func() {
 				msg, err := d.consumer.Fetch(ctx)
@@ -133,6 +157,15 @@ func (d *chapterDispatcher) receive(ctx context.Context, msg kafka.Message) {
 	if err := json.Unmarshal(msg.Value, &job.req); err != nil {
 		obs.From(ctx).Error("error deserializing chapter message", "error", err, "payload", payloadFingerprint(msg.Value))
 		sendToDLQ(ctx, d.producer, d.cfg.TopicDLQ, d.cfg.TopicChapterRequested, msg.Value, err)
+		// A field of the wrong type leaves the others readable.
+		if job.req.ChapterID != "" {
+			releaseChapterRequest(ctx, d.rdb, job.req.ChapterID)
+		}
+		d.finish(ctx, msg)
+		return
+	}
+	if wasAnswered(ctx, d.rdb, job.req.JobID) {
+		obs.From(ctx).Info("chapter already answered, skipping it", "job_id", job.req.JobID, "chapter_id", job.req.ChapterID)
 		d.finish(ctx, msg)
 		return
 	}
