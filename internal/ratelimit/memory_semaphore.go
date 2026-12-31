@@ -6,30 +6,57 @@ import (
 )
 
 type MemorySemaphore struct {
-	locks sync.Map
-	max   int
+	defaultLimit int
+
+	mu    sync.Mutex
+	held  map[string]int
+	freed chan struct{} // closed and replaced on every release
 }
 
-func NewMemorySemaphore(maxConcurrency int) *MemorySemaphore {
+func NewMemorySemaphore(defaultLimit int) *MemorySemaphore {
 	return &MemorySemaphore{
-		max: maxConcurrency,
+		defaultLimit: defaultLimit,
+		held:         make(map[string]int),
+		freed:        make(chan struct{}),
 	}
 }
 
-func (m *MemorySemaphore) Acquire(ctx context.Context, domain string) (func(), error) {
-	if domain == "" {
-		domain = "global"
+func (m *MemorySemaphore) Acquire(ctx context.Context, domain string, limit int) (func(), error) {
+	for {
+		release, freed := m.tryAcquire(domain, limit)
+		if release != nil {
+			return release, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-freed:
+		}
 	}
+}
 
-	actual, _ := m.locks.LoadOrStore(domain, make(chan struct{}, m.max))
-	sem := actual.(chan struct{})
+func (m *MemorySemaphore) TryAcquire(_ context.Context, domain string, limit int) (func(), bool, error) {
+	release, _ := m.tryAcquire(domain, limit)
+	return release, release != nil, nil
+}
 
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case sem <- struct{}{}:
-		return func() {
-			<-sem
-		}, nil
+// tryAcquire returns, when the domain is full, a channel that is closed when a
+// slot of any domain is released.
+func (m *MemorySemaphore) tryAcquire(domain string, limit int) (release func(), freed <-chan struct{}) {
+	if limit < 1 {
+		limit = m.defaultLimit
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.held[domain] >= limit {
+		return nil, m.freed
+	}
+	m.held[domain]++
+	return sync.OnceFunc(func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.held[domain]--
+		close(m.freed)
+		m.freed = make(chan struct{})
+	}), nil
 }

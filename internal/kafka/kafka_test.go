@@ -173,3 +173,12 @@ func TestProducer_SequentialPublishesDoNotWaitForABatchToFill(t *testing.T) {
 		t.Errorf("%d sequential publishes took %s, want under 1s", publishes, elapsed)
 	}
 }
+
+// Offsets are committed by position, so a lost one would skip messages.
+func TestNewMessage_ExposesThePosition(t *testing.T) {
+	msg := newMessage(segmentiokafka.Message{Partition: 2, Offset: 7})
+
+	if msg.Partition != 2 || msg.Offset != 7 {
+		t.Fatalf("position = %d/%d, want 2/7", msg.Partition, msg.Offset)
+	}
+}

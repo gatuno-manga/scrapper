@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -66,8 +67,13 @@ func main() {
 	}
 	defer pool.Close()
 
+	if cfg.BrowserPoolSize < cfg.ChapterWorkers {
+		slog.Warn("fewer browser contexts than chapter workers, some chapters will wait for one",
+			"browser_pool_size", cfg.BrowserPoolSize, "chapter_workers", cfg.ChapterWorkers)
+	}
+
 	limiter := ratelimit.NewRedisRateLimiter(rdb)
-	semaphore := ratelimit.NewRedisSemaphore(rdb, 2) // Max 2 browsers per domain globally
+	semaphore := ratelimit.NewRedisSemaphore(rdb, 2) // Max 2 browsers per domain globally, unless the site sets concurrencyLimit
 
 	// Scraper
 	engine := scraper.NewScraper(pool, cfg.CacheMaxSizeMB*1024*1024, limiter, semaphore, flaresolverr.NewClient(cfg.FlareSolverrURL))
@@ -123,6 +129,7 @@ func main() {
 
 	<-ctx.Done()
 	slog.Info("shutting down, draining in-flight jobs", "grace_period", cfg.ShutdownGracePeriod)
+	pool.StopWaiting()
 
 	drained := make(chan struct{})
 	go func() {
@@ -261,6 +268,7 @@ func fetchOptionalWebsiteConfig(ctx context.Context, rdb *redis.Client, websiteI
 // imageScraper is the part of *scraper.Scraper that needs a browser, so that
 // the handlers can be tested without one.
 type imageScraper interface {
+	TryReserveDomain(ctx context.Context, targetURL string, limit int) (release func(), ok bool, err error)
 	ScrapeChapter(ctx context.Context, req models.ScrapingChapterRequest, config models.WebsiteConfig, timings *scraper.PhaseTimings) (string, []string, <-chan scraper.ImageResult, func(), error)
 	ScrapeCovers(ctx context.Context, req models.ScrapingCoversRequest, config models.WebsiteConfig) (<-chan scraper.ImageResult, func())
 	ScrapeImages(ctx context.Context, req models.ScrapingImagesRequest, config models.WebsiteConfig) (<-chan scraper.ImageResult, func())
@@ -280,42 +288,24 @@ func chapterOutcome(found, failed int) (errorCode, message string) {
 }
 
 func handleChapterRequests(ctx context.Context, consumer kafka.MessageConsumer, producer kafka.Publisher, engine imageScraper, s3 *storage.S3Client, rdb *redis.Client, cfg config.Config) {
-	for {
-		msg, err := consumer.Fetch(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			obs.From(ctx).Warn("error fetching chapter message", "error", err)
-			continue
-		}
+	dispatcher := &chapterDispatcher{
+		consumer: consumer,
+		producer: producer,
+		engine:   engine,
+		rdb:      rdb,
+		cfg:      cfg,
+		process: func(jobCtx context.Context, job *chapterJob) {
+			req, msg := job.req, job.msg
 
-		var req models.ScrapingChapterRequest
-		if err := json.Unmarshal(msg.Value, &req); err != nil {
-			obs.From(ctx).Error("error deserializing chapter message", "error", err, "payload", payloadFingerprint(msg.Value))
-			sendToDLQ(ctx, producer, cfg.TopicDLQ, cfg.TopicChapterRequested, msg.Value, err)
-			commitOrLog(ctx, consumer, msg)
-			continue
-		}
-
-		logger := slog.With(
-			"job_id", req.JobID,
-			"chapter_id", req.ChapterID,
-			"website_id", req.WebsiteID,
-			"topic", cfg.TopicChapterRequested,
-		)
-		jobCtx := obs.With(ctx, logger)
-
-		func(req models.ScrapingChapterRequest, msg kafka.Message) {
-			// Commit the offset after the processing finishes (at-least-once).
-			// By doing this synchronously, we guarantee offsets advance strictly in order.
-			defer commitOrLog(jobCtx, consumer, msg)
-
-			obs.From(jobCtx).Info("processing chapter request")
+			obs.From(jobCtx).Info("processing chapter request", "queue_ms", time.Since(job.receivedAt).Milliseconds())
 
 			answered := false
 			defer func() {
-				if !answered {
+				if !answered && jobCtx.Err() != nil {
+					job.interrupted = true
+				}
+				// The API keeps waiting for a chapter that will run again.
+				if !answered && !job.interrupted {
 					releaseChapterRequest(jobCtx, rdb, req.ChapterID)
 				}
 			}()
@@ -323,6 +313,10 @@ func handleChapterRequests(ctx context.Context, consumer kafka.MessageConsumer, 
 			jobStart := time.Now()
 			producer := &timedPublisher{Publisher: producer}
 			failChapter := func(errorCode, message string) {
+				// The grace period is over, which is no fault of the chapter.
+				if jobCtx.Err() != nil {
+					return
+				}
 				metrics.JobsTotal.WithLabelValues(cfg.TopicChapterRequested, "failed").Inc()
 				metrics.JobDurationSeconds.WithLabelValues(cfg.TopicChapterRequested).Observe(time.Since(jobStart).Seconds())
 				answered = publishKeyedOrLog(jobCtx, producer, cfg.TopicChapterFailed, req.ChapterID, models.ScrapingChapterFailed{
@@ -342,6 +336,11 @@ func handleChapterRequests(ctx context.Context, consumer kafka.MessageConsumer, 
 
 			timings := &scraper.PhaseTimings{}
 			title, imageUrls, results, cleanup, err := engine.ScrapeChapter(jobCtx, req, wc, timings)
+			if errors.Is(err, scraper.ErrShuttingDown) {
+				job.interrupted = true
+				obs.From(jobCtx).Info("chapter left for the next start")
+				return
+			}
 			if err != nil {
 				obs.From(jobCtx).Error("scrape failed", "error", err,
 					"sem_wait_ms", timings.SemWaitMs, "solve_ms", timings.SolveMs, "nav_ms", timings.NavMs, "prepare_ms", timings.PrepareMs)
@@ -443,8 +442,9 @@ func handleChapterRequests(ctx context.Context, consumer kafka.MessageConsumer, 
 				"images_failed", uploads.Failed,
 				"degraded", degraded,
 			)
-		}(req, msg)
+		},
 	}
+	dispatcher.run(ctx)
 }
 
 func handleUpdateBookRequests(ctx context.Context, consumer *kafka.Consumer, producer *kafka.Producer, engine *scraper.Scraper, rdb *redis.Client, cfg config.Config) {

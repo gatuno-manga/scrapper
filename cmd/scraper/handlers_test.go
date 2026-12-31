@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gatuno/scraper/internal/config"
@@ -37,28 +38,49 @@ var testConfig = config.Config{
 	TopicImageProcessing:       "image.processing",
 	TopicDLQ:                   "dlq",
 	UploadConcurrency:          4,
+	ChapterWorkers:             4,
+	ShutdownGracePeriod:        time.Minute,
 }
 
-// fakeConsumer hands out its messages and then cancels the context, which is
-// what makes a handler return.
+// fakeConsumer hands out its messages, numbering them as one partition does. It
+// then cancels the context, which is what makes a handler return, or without
+// cancel waits for the test to do it.
 type fakeConsumer struct {
-	messages  []kafka.Message
-	cancel    context.CancelFunc
+	messages []kafka.Message
+	cancel   context.CancelFunc
+
+	mu        sync.Mutex
+	fetched   int
 	committed int
+	offsets   []int64 // of each commit
 }
 
 func (c *fakeConsumer) Fetch(ctx context.Context) (kafka.Message, error) {
-	if len(c.messages) == 0 {
-		c.cancel()
+	c.mu.Lock()
+	next := c.fetched
+	if next < len(c.messages) {
+		c.fetched++
+	}
+	c.mu.Unlock()
+	if next == len(c.messages) {
+		if c.cancel != nil {
+			c.cancel()
+		}
+		<-ctx.Done()
 		return kafka.Message{}, ctx.Err()
 	}
-	msg := c.messages[0]
-	c.messages = c.messages[1:]
+	msg := c.messages[next]
+	if msg.Offset == 0 {
+		msg.Offset = int64(next)
+	}
 	return msg, nil
 }
 
-func (c *fakeConsumer) Commit(context.Context, kafka.Message) error {
+func (c *fakeConsumer) Commit(_ context.Context, msg kafka.Message) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.committed++
+	c.offsets = append(c.offsets, msg.Offset)
 	return nil
 }
 
@@ -101,6 +123,8 @@ func (p *fakePublisher) Close() error { return nil }
 // topics leaves out the image processing requests, which are not the outcome
 // of a job.
 func (p *fakePublisher) topics() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	topics := []string{}
 	for _, e := range p.events {
 		if e.topic != testConfig.TopicImageProcessing {
@@ -116,12 +140,20 @@ func (p *fakePublisher) last() published { return p.events[len(p.events)-1] }
 // error is a failed download.
 type fakeScraper struct {
 	outcomes []error
+
+	mu       sync.Mutex
 	calls    int
 	cleanups int
 	config   models.WebsiteConfig
 }
 
+func (s *fakeScraper) TryReserveDomain(context.Context, string, int) (func(), bool, error) {
+	return func() {}, true, nil
+}
+
 func (s *fakeScraper) scrape(config models.WebsiteConfig) (<-chan scraper.ImageResult, func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.calls++
 	s.config = config
 	results := make(chan scraper.ImageResult, len(s.outcomes))
@@ -129,7 +161,11 @@ func (s *fakeScraper) scrape(config models.WebsiteConfig) (<-chan scraper.ImageR
 		results <- scraper.ImageResult{Index: i, Data: []byte("image"), Error: err}
 	}
 	close(results)
-	return results, func() { s.cleanups++ }
+	return results, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.cleanups++
+	}
 }
 
 func (s *fakeScraper) ScrapeChapter(_ context.Context, _ models.ScrapingChapterRequest, config models.WebsiteConfig, _ *scraper.PhaseTimings) (string, []string, <-chan scraper.ImageResult, func(), error) {
