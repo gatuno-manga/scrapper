@@ -42,7 +42,8 @@ func (s *S3Client) EnsureBucket(ctx context.Context, bucketName string) error {
 
 	if !exists {
 		err = s.client.MakeBucket(ctx, bucketName, minio.MakeBucketOptions{})
-		if err != nil {
+		// Another upload can create it between the check and this call.
+		if err != nil && minio.ToErrorResponse(err).Code != minio.BucketAlreadyOwnedByYou {
 			return fmt.Errorf("failed to create bucket: %w", err)
 		}
 	}
