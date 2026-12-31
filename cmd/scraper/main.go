@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -322,6 +321,7 @@ func handleChapterRequests(ctx context.Context, consumer kafka.MessageConsumer, 
 			}()
 
 			jobStart := time.Now()
+			producer := &timedPublisher{Publisher: producer}
 			failChapter := func(errorCode, message string) {
 				metrics.JobsTotal.WithLabelValues(cfg.TopicChapterRequested, "failed").Inc()
 				metrics.JobDurationSeconds.WithLabelValues(cfg.TopicChapterRequested).Observe(time.Since(jobStart).Seconds())
@@ -358,6 +358,9 @@ func handleChapterRequests(ctx context.Context, consumer kafka.MessageConsumer, 
 				return
 			}
 
+			// The downloads are already running when ScrapeChapter returns.
+			downloadStart := time.Now()
+
 			// Emit intermediate event for Fast-Track reading
 			intermediateImages := make([]models.ScrapedImage, 0, len(imageUrls))
 			for _, url := range imageUrls {
@@ -374,84 +377,18 @@ func handleChapterRequests(ctx context.Context, consumer kafka.MessageConsumer, 
 				Images:       intermediateImages,
 			})
 
-			type processedImage struct {
-				Index int
-				Image models.ScrapedImage
-			}
-			processedImages := make([]processedImage, 0, len(imageUrls))
+			uploads := uploadStage{s3: s3, producer: producer, cfg: cfg, target: req.UploadTarget, kind: "image"}.run(jobCtx, results)
 
-			downloadUploadStart := time.Now()
-			var uploadMs int64
-			var imagesFailed int
-
-			for r := range results {
-				if r.Error != nil {
-					imagesFailed++
-					metrics.ImagesTotal.WithLabelValues("download_failed").Inc()
-					obs.From(jobCtx).Debug("image download failed", "image_index", r.Index, "error", r.Error)
-					continue
-				}
-
-				// Generate unique ID for the image (UUIDv7 for better time-sorting/locality)
-				imgID, err := newImageID()
-				if err != nil {
-					imagesFailed++
-					obs.From(jobCtx).Warn("failed to generate image id", "image_index", r.Index, "error", err)
-					r.Data = nil
-					continue
-				}
-
-				rawName, targetName := generateS3Keys(req.UploadTarget.PathPrefix, imgID)
-
-				obs.From(jobCtx).Debug("attempting upload", "image_index", r.Index, "bucket", req.UploadTarget.Bucket, "object", rawName, "bytes", len(r.Data))
-				uploadStart := time.Now()
-				_, uploadErr := s3.Upload(jobCtx, req.UploadTarget.Bucket, rawName, r.Data)
-				uploadMs += time.Since(uploadStart).Milliseconds()
-				if uploadErr != nil {
-					imagesFailed++
-					metrics.ImagesTotal.WithLabelValues("upload_failed").Inc()
-					obs.From(jobCtx).Error("upload failed", "image_index", r.Index, "error", uploadErr)
-					r.Data = nil
-					continue
-				}
-				metrics.ImagesTotal.WithLabelValues("ok").Inc()
-				metrics.ImageBytesTotal.Add(float64(len(r.Data)))
-
-				rawPathWithBucket := fmt.Sprintf("%s/%s", req.UploadTarget.Bucket, rawName)
-
-				// Publish image processing request IMMEDIATELY
-				publishOrLog(jobCtx, producer, cfg.TopicImageProcessing, models.ImageProcessingRequested{
-					RawPath:      rawPathWithBucket,
-					TargetBucket: cfg.ProcessedImagesBucket,
-					TargetPath:   targetName,
-					IsBackfill:   false,
+			scImages := make([]models.ScrapedImage, 0, len(uploads.Stored))
+			for _, stored := range uploads.Stored {
+				scImages = append(scImages, models.ScrapedImage{
+					OriginalURL: imageUrls[stored.Index],
+					Path:        stored.Path,
 				})
-
-				// Store minimal metadata for final sorting
-				processedImages = append(processedImages, processedImage{
-					Index: r.Index,
-					Image: models.ScrapedImage{
-						OriginalURL: imageUrls[r.Index],
-						Path:        rawPathWithBucket,
-					},
-				})
-
-				// Early memory release for GC
-				r.Data = nil
-			}
-
-			// Sort only the metadata by index to ensure correct order
-			sort.Slice(processedImages, func(i, j int) bool {
-				return processedImages[i].Index < processedImages[j].Index
-			})
-
-			scImages := make([]models.ScrapedImage, 0, len(processedImages))
-			for _, pi := range processedImages {
-				scImages = append(scImages, pi.Image)
 			}
 
 			event := "chapter.completed"
-			if errorCode, message := chapterOutcome(len(imageUrls), imagesFailed); errorCode != "" {
+			if errorCode, message := chapterOutcome(len(imageUrls), uploads.Failed); errorCode != "" {
 				event = "chapter.failed"
 				failChapter(errorCode, message)
 			} else {
@@ -466,15 +403,11 @@ func handleChapterRequests(ctx context.Context, consumer kafka.MessageConsumer, 
 				})
 			}
 
-			// downloadUploadMs covers both the concurrent download workers and the
-			// serial upload loop, which overlap (uploads start as soon as the first
-			// result arrives). uploadMs is measured directly around each s3.Upload
-			// call; downloadMs is the remainder — an approximation, not a clean
-			// wall-clock split, since the two phases are pipelined rather than
-			// sequential.
-			downloadUploadMs := time.Since(downloadUploadStart).Milliseconds()
-			downloadMs := downloadUploadMs - uploadMs
-			degraded := imagesFailed > 0
+			// Downloads, uploads and publishes overlap, so each figure is the wall
+			// clock of its own phase and their sum can exceed duration_ms.
+			downloadMs := uploads.DownloadedAt.Sub(downloadStart).Milliseconds()
+			publishMs := producer.clock.milliseconds()
+			degraded := uploads.Failed > 0
 
 			for phase, ms := range map[string]int64{
 				"sem_wait": timings.SemWaitMs,
@@ -483,7 +416,8 @@ func handleChapterRequests(ctx context.Context, consumer kafka.MessageConsumer, 
 				"scroll":   timings.ScrollMs,
 				"extract":  timings.ExtractMs,
 				"download": downloadMs,
-				"upload":   uploadMs,
+				"upload":   uploads.UploadMs,
+				"publish":  publishMs,
 			} {
 				metrics.PhaseDurationSeconds.WithLabelValues(phase).Observe(float64(ms) / 1000)
 			}
@@ -502,10 +436,11 @@ func handleChapterRequests(ctx context.Context, consumer kafka.MessageConsumer, 
 				"scroll_ms", timings.ScrollMs,
 				"extract_ms", timings.ExtractMs,
 				"download_ms", downloadMs,
-				"upload_ms", uploadMs,
+				"upload_ms", uploads.UploadMs,
+				"publish_ms", publishMs,
 				"images_found", len(imageUrls),
 				"images_ok", len(scImages),
-				"images_failed", imagesFailed,
+				"images_failed", uploads.Failed,
 				"degraded", degraded,
 			)
 		}(req, msg)
@@ -689,70 +624,37 @@ func handleCoversRequests(ctx context.Context, consumer kafka.MessageConsumer, p
 			results, cleanup := engine.ScrapeCovers(jobCtx, req, wc)
 			defer cleanup()
 
-			coverResults := make([]models.ScrapingCoverResult, 0, len(req.Covers))
-			var lastErr error
-			for r := range results {
-				if r.Error != nil {
-					lastErr = r.Error
-					metrics.ImagesTotal.WithLabelValues("download_failed").Inc()
-					obs.From(jobCtx).Debug("cover download failed", "image_index", r.Index, "error", r.Error)
-					continue
+			coverURL := func(index int) string {
+				if index >= 0 && index < len(req.Covers) {
+					return req.Covers[index].URL
 				}
+				return ""
+			}
+			uploads := uploadStage{
+				s3: s3, producer: producer, cfg: cfg, target: req.UploadTarget, kind: "cover",
+				annotate: func(index int, msg *models.ImageProcessingRequested) {
+					msg.OriginalURL = coverURL(index)
+					msg.Widths = req.Widths
+				},
+			}.run(jobCtx, results)
 
-				var originalURL string
-				if r.Index >= 0 && r.Index < len(req.Covers) {
-					originalURL = req.Covers[r.Index].URL
-				}
-
-				// Path pattern: <prefix>/<shard>/<uuid>.jpg
-				imgID, err := newImageID()
-				if err != nil {
-					lastErr = err
-					obs.From(jobCtx).Warn("failed to generate cover id", "image_index", r.Index, "error", err)
-					r.Data = nil
-					continue
-				}
-				rawName, targetName := generateS3Keys(req.UploadTarget.PathPrefix, imgID)
-
-				if _, err := s3.Upload(jobCtx, req.UploadTarget.Bucket, rawName, r.Data); err != nil {
-					lastErr = err
-					metrics.ImagesTotal.WithLabelValues("upload_failed").Inc()
-					obs.From(jobCtx).Error("cover upload failed", "image_index", r.Index, "error", err)
-					r.Data = nil
-					continue
-				}
-				metrics.ImagesTotal.WithLabelValues("ok").Inc()
-				metrics.ImageBytesTotal.Add(float64(len(r.Data)))
-
-				rawPathWithBucket := fmt.Sprintf("%s/%s", req.UploadTarget.Bucket, rawName)
-
+			coverResults := make([]models.ScrapingCoverResult, 0, len(uploads.Stored))
+			for _, stored := range uploads.Stored {
 				coverResults = append(coverResults, models.ScrapingCoverResult{
-					OriginalURL: originalURL,
-					Path:        rawPathWithBucket,
+					OriginalURL: coverURL(stored.Index),
+					Path:        stored.Path,
 				})
-
-				publishOrLog(jobCtx, producer, cfg.TopicImageProcessing, models.ImageProcessingRequested{
-					RawPath:      rawPathWithBucket,
-					OriginalURL:  originalURL,
-					TargetBucket: cfg.ProcessedImagesBucket,
-					TargetPath:   targetName,
-					IsBackfill:   false,
-					Widths:       req.Widths,
-				})
-
-				// Early memory release for GC
-				r.Data = nil
 			}
 
 			if len(req.Covers) > 0 && len(coverResults) == 0 {
 				metrics.JobsTotal.WithLabelValues(cfg.TopicCoversRequested, "failed").Inc()
 				metrics.JobDurationSeconds.WithLabelValues(cfg.TopicCoversRequested).Observe(time.Since(jobStart).Seconds())
-				obs.From(jobCtx).Error("covers scrape failed", "total", len(req.Covers), "error", lastErr)
+				obs.From(jobCtx).Error("covers scrape failed", "total", len(req.Covers), "error", uploads.LastErr)
 				publishKeyedOrLog(jobCtx, producer, cfg.TopicCoversFailed, req.JobID, models.ScrapingCoversFailed{
 					JobID:   req.JobID,
 					BookID:  req.BookID,
 					Error:   "SCRAPE_FAILED",
-					Message: fmt.Sprintf("none of the %d covers was stored: %v", len(req.Covers), lastErr),
+					Message: fmt.Sprintf("none of the %d covers was stored: %v", len(req.Covers), uploads.LastErr),
 				})
 				return
 			}
@@ -817,46 +719,11 @@ func handleImagesRequests(ctx context.Context, consumer kafka.MessageConsumer, p
 			results, cleanup := engine.ScrapeImages(jobCtx, req, wc)
 			defer cleanup()
 
+			uploads := uploadStage{s3: s3, producer: producer, cfg: cfg, target: req.UploadTarget, kind: "image"}.run(jobCtx, results)
+
 			urlMap := make(map[string]string)
-			count := 0
-			for r := range results {
-				if r.Error != nil {
-					metrics.ImagesTotal.WithLabelValues("download_failed").Inc()
-					obs.From(jobCtx).Debug("image download failed", "image_index", r.Index, "error", r.Error)
-					continue
-				}
-
-				imgID, err := newImageID()
-				if err != nil {
-					obs.From(jobCtx).Warn("failed to generate image id", "image_index", r.Index, "error", err)
-					r.Data = nil
-					continue
-				}
-				rawName, targetName := generateS3Keys(req.UploadTarget.PathPrefix, imgID)
-
-				if _, err := s3.Upload(jobCtx, req.UploadTarget.Bucket, rawName, r.Data); err != nil {
-					metrics.ImagesTotal.WithLabelValues("upload_failed").Inc()
-					obs.From(jobCtx).Error("image upload failed", "image_index", r.Index, "error", err)
-					r.Data = nil
-					continue
-				}
-				metrics.ImagesTotal.WithLabelValues("ok").Inc()
-				metrics.ImageBytesTotal.Add(float64(len(r.Data)))
-
-				rawPathWithBucket := fmt.Sprintf("%s/%s", req.UploadTarget.Bucket, rawName)
-
-				publishOrLog(jobCtx, producer, cfg.TopicImageProcessing, models.ImageProcessingRequested{
-					RawPath:      rawPathWithBucket,
-					TargetBucket: cfg.ProcessedImagesBucket,
-					TargetPath:   targetName,
-					IsBackfill:   false,
-				})
-
-				urlMap[req.ImageURLs[r.Index]] = rawPathWithBucket
-				count++
-
-				// Early memory release for GC
-				r.Data = nil
+			for _, stored := range uploads.Stored {
+				urlMap[req.ImageURLs[stored.Index]] = stored.Path
 			}
 
 			source := req.Source
@@ -875,7 +742,7 @@ func handleImagesRequests(ctx context.Context, consumer kafka.MessageConsumer, p
 
 			metrics.JobsTotal.WithLabelValues(cfg.TopicImagesRequested, "ok").Inc()
 			metrics.JobDurationSeconds.WithLabelValues(cfg.TopicImagesRequested).Observe(time.Since(jobStart).Seconds())
-			obs.From(jobCtx).Info("images request completed", "processed", count, "total", len(req.ImageURLs), "duration_ms", time.Since(jobStart).Milliseconds())
+			obs.From(jobCtx).Info("images request completed", "processed", len(uploads.Stored), "total", len(req.ImageURLs), "duration_ms", time.Since(jobStart).Milliseconds())
 		}(req, msg)
 	}
 }
