@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
@@ -35,6 +36,7 @@ var testConfig = config.Config{
 	TopicImagesCompleted:       "images.completed",
 	TopicImageProcessing:       "image.processing",
 	TopicDLQ:                   "dlq",
+	UploadConcurrency:          4,
 }
 
 // fakeConsumer hands out its messages and then cancels the context, which is
@@ -71,18 +73,25 @@ type published struct {
 	value     []byte
 }
 
-type fakePublisher struct{ events []published }
+type fakePublisher struct {
+	mu     sync.Mutex
+	events []published
+}
 
 func (p *fakePublisher) Publish(ctx context.Context, topic string, message interface{}) error {
 	return p.PublishKeyed(ctx, topic, "", message)
 }
 
 func (p *fakePublisher) PublishKeyed(_ context.Context, topic, key string, message interface{}) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.events = append(p.events, published{topic: topic, key: key, message: message})
 	return nil
 }
 
 func (p *fakePublisher) PublishToPartition(_ context.Context, topic string, partition int, headers map[string][]byte, value []byte) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.events = append(p.events, published{topic: topic, partition: partition, headers: headers, value: value})
 	return nil
 }
