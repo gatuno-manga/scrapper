@@ -19,6 +19,7 @@ type WebsiteConfig struct {
 	ChapterTitleSelector         string                 `json:"chapterTitleSelector"`
 	BookInfoExtractScript        string                 `json:"bookInfoExtractScript"`
 	NewBookExtractScript         string                 `json:"newBookExtractScript"`
+	ChapterExtractScript         string                 `json:"chapterExtractScript"`
 	ConcurrencyLimit             int                    `json:"concurrencyLimit"`
 	UseNetworkInterception       bool                   `json:"useNetworkInterception"`
 	UseScreenshotMode            bool                   `json:"useScreenshotMode"`
@@ -107,11 +108,17 @@ type ImageProcessingRequested struct {
 	Widths       []int  `json:"widths,omitempty"`
 }
 
+// TestContextPages is the Context of a test of a chapterExtractScript, which
+// runs as it does in a chapter. Any other script runs on the opened page.
+const TestContextPages = "PAGES"
+
 type ScrapingTestRequest struct {
-	TargetURL        string `json:"targetUrl"`
-	Script           string `json:"script"`
-	UseFlareSolverr  bool   `json:"useFlareSolverr"`
-	CloudflareBypass bool   `json:"cloudflareBypass"`
+	TargetURL        string            `json:"targetUrl"`
+	Script           string            `json:"script"`
+	Context          string            `json:"context"`
+	Headers          map[string]string `json:"headers"`
+	UseFlareSolverr  bool              `json:"useFlareSolverr"`
+	CloudflareBypass bool              `json:"cloudflareBypass"`
 }
 
 type ScrapingUpdateBookRequest struct {
