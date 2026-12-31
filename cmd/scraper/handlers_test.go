@@ -1,0 +1,259 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/gatuno/scraper/internal/config"
+	"github.com/gatuno/scraper/internal/kafka"
+	"github.com/gatuno/scraper/internal/metrics"
+	"github.com/gatuno/scraper/internal/models"
+	"github.com/gatuno/scraper/internal/scraper"
+	"github.com/gatuno/scraper/internal/storage"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/redis/go-redis/v9"
+)
+
+var testConfig = config.Config{
+	TopicChapterRequested:      "chapter.requested",
+	TopicChapterPagesExtracted: "chapter.pages_extracted",
+	TopicChapterCompleted:      "chapter.completed",
+	TopicChapterFailed:         "chapter.failed",
+	TopicCoversRequested:       "covers.requested",
+	TopicCoversCompleted:       "covers.completed",
+	TopicImagesRequested:       "images.requested",
+	TopicImagesCompleted:       "images.completed",
+	TopicImageProcessing:       "image.processing",
+	TopicDLQ:                   "dlq",
+}
+
+// fakeConsumer hands out its messages and then cancels the context, which is
+// what makes a handler return.
+type fakeConsumer struct {
+	messages  []kafka.Message
+	cancel    context.CancelFunc
+	committed int
+}
+
+func (c *fakeConsumer) Fetch(ctx context.Context) (kafka.Message, error) {
+	if len(c.messages) == 0 {
+		c.cancel()
+		return kafka.Message{}, ctx.Err()
+	}
+	msg := c.messages[0]
+	c.messages = c.messages[1:]
+	return msg, nil
+}
+
+func (c *fakeConsumer) Commit(context.Context, kafka.Message) error {
+	c.committed++
+	return nil
+}
+
+func (c *fakeConsumer) FetchMessage(ctx context.Context, _ interface{}) (kafka.Message, error) {
+	return c.Fetch(ctx)
+}
+
+func (c *fakeConsumer) Close() error { return nil }
+
+type published struct {
+	topic   string
+	key     string
+	message interface{}
+}
+
+type fakePublisher struct{ events []published }
+
+func (p *fakePublisher) Publish(ctx context.Context, topic string, message interface{}) error {
+	return p.PublishKeyed(ctx, topic, "", message)
+}
+
+func (p *fakePublisher) PublishKeyed(_ context.Context, topic, key string, message interface{}) error {
+	p.events = append(p.events, published{topic: topic, key: key, message: message})
+	return nil
+}
+
+func (p *fakePublisher) Close() error { return nil }
+
+// topics leaves out the image processing requests, which are not the outcome
+// of a job.
+func (p *fakePublisher) topics() []string {
+	topics := []string{}
+	for _, e := range p.events {
+		if e.topic != testConfig.TopicImageProcessing {
+			topics = append(topics, e.topic)
+		}
+	}
+	return topics
+}
+
+func (p *fakePublisher) last() published { return p.events[len(p.events)-1] }
+
+// fakeScraper returns one result per entry of outcomes: nil is an image, an
+// error is a failed download.
+type fakeScraper struct {
+	outcomes []error
+	calls    int
+	cleanups int
+	config   models.WebsiteConfig
+}
+
+func (s *fakeScraper) scrape(config models.WebsiteConfig) (<-chan scraper.ImageResult, func()) {
+	s.calls++
+	s.config = config
+	results := make(chan scraper.ImageResult, len(s.outcomes))
+	for i, err := range s.outcomes {
+		results <- scraper.ImageResult{Index: i, Data: []byte("image"), Error: err}
+	}
+	close(results)
+	return results, func() { s.cleanups++ }
+}
+
+func (s *fakeScraper) ScrapeChapter(_ context.Context, _ models.ScrapingChapterRequest, config models.WebsiteConfig, _ *scraper.PhaseTimings) (string, []string, <-chan scraper.ImageResult, func(), error) {
+	results, cleanup := s.scrape(config)
+	return "title", make([]string, len(s.outcomes)), results, cleanup, nil
+}
+
+func (s *fakeScraper) ScrapeCovers(_ context.Context, _ models.ScrapingCoversRequest, config models.WebsiteConfig) (<-chan scraper.ImageResult, func()) {
+	return s.scrape(config)
+}
+
+func (s *fakeScraper) ScrapeImages(_ context.Context, _ models.ScrapingImagesRequest, config models.WebsiteConfig) (<-chan scraper.ImageResult, func()) {
+	return s.scrape(config)
+}
+
+func newTestStorage(t *testing.T) *storage.S3Client {
+	t.Helper()
+	ts := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(ts.Close)
+	s3, err := storage.NewS3Client(strings.TrimPrefix(ts.URL, "http://"), "key", "secret", "us-east-1", false)
+	if err != nil {
+		t.Fatalf("NewS3Client: %v", err)
+	}
+	return s3
+}
+
+func newUnreachableRedis(t *testing.T) *redis.Client {
+	t.Helper()
+	rdb := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1})
+	t.Cleanup(func() { rdb.Close() })
+	return rdb
+}
+
+type imageHandler func(context.Context, kafka.MessageConsumer, kafka.Publisher, imageScraper, *storage.S3Client, *redis.Client, config.Config)
+
+func runImageHandler(t *testing.T, handler imageHandler, engine *fakeScraper, payload string) *fakePublisher {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	consumer := &fakeConsumer{messages: []kafka.Message{{Value: []byte(payload)}}, cancel: cancel}
+	producer := &fakePublisher{}
+
+	handler(ctx, consumer, producer, engine, newTestStorage(t), newUnreachableRedis(t), testConfig)
+
+	if consumer.committed != 1 {
+		t.Errorf("commits = %d, want 1", consumer.committed)
+	}
+	if engine.cleanups != engine.calls {
+		t.Errorf("cleanups = %d after %d scrapes", engine.cleanups, engine.calls)
+	}
+	return producer
+}
+
+func jobCount(topic, outcome string) string {
+	rec := httptest.NewRecorder()
+	promhttp.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	prefix := fmt.Sprintf("scraper_jobs_total{outcome=%q,topic=%q} ", outcome, topic)
+	for _, line := range strings.Split(rec.Body.String(), "\n") {
+		if count, ok := strings.CutPrefix(line, prefix); ok {
+			return count
+		}
+	}
+	return "0"
+}
+
+func assertTopics(t *testing.T, producer *fakePublisher, want ...string) {
+	t.Helper()
+	if got := producer.topics(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("published to %v, want %v", got, want)
+	}
+}
+
+var errDownload = errors.New("bad status: 404")
+
+func TestChapterOutcome(t *testing.T) {
+	tests := []struct {
+		name          string
+		found, failed int
+		wantCode      string
+		wantInMessage string
+	}{
+		{"nothing found", 0, 0, "NO_IMAGES", ""},
+		{"one failure", 10, 1, "IMAGES_INCOMPLETE", "1 of 10"},
+		{"complete", 10, 0, "", ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			code, message := chapterOutcome(tt.found, tt.failed)
+
+			if code != tt.wantCode {
+				t.Errorf("code = %q, want %q", code, tt.wantCode)
+			}
+			if !strings.Contains(message, tt.wantInMessage) {
+				t.Errorf("message = %q, want it to contain %q", message, tt.wantInMessage)
+			}
+		})
+	}
+}
+
+// The API replaces the pages of a chapter with the ones of the completion
+// event, so completing an incomplete chapter destroys pages it already had.
+func TestHandleChapterRequests_OnlyCompletesWithEveryImage(t *testing.T) {
+	const payload = `{"jobId":"job","chapterId":"chapter","websiteConfig":{},"uploadTarget":{"bucket":"processing"}}`
+	tests := []struct {
+		name       string
+		outcomes   []error
+		wantTopics []string
+		wantError  string
+		wantMetric string
+	}{
+		{"no images", nil, []string{"chapter.failed"}, "NO_IMAGES", "failed"},
+		{"one failed", []error{nil, errDownload}, []string{"chapter.pages_extracted", "chapter.failed"}, "IMAGES_INCOMPLETE", "failed"},
+		{"all stored", []error{nil, nil}, []string{"chapter.pages_extracted", "chapter.completed"}, "", "ok"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			metrics.JobsTotal.Reset()
+
+			producer := runImageHandler(t, handleChapterRequests, &fakeScraper{outcomes: tt.outcomes}, payload)
+
+			assertTopics(t, producer, tt.wantTopics...)
+			if event := producer.last(); event.key != "chapter" {
+				t.Errorf("key = %q, want the chapter id", event.key)
+			}
+			if tt.wantError != "" {
+				got := producer.last().message.(models.ScrapingChapterFailed)
+				if got.Error != tt.wantError || got.JobID != "job" || got.ChapterID != "chapter" {
+					t.Errorf("failed event = %+v, want error %s", got, tt.wantError)
+				}
+			}
+			for _, outcome := range []string{"ok", "failed"} {
+				want := "0"
+				if outcome == tt.wantMetric {
+					want = "1"
+				}
+				if got := jobCount("chapter.requested", outcome); got != want {
+					t.Errorf("jobs %s = %s, want %s", outcome, got, want)
+				}
+			}
+		})
+	}
+}

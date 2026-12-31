@@ -198,6 +198,14 @@ go tool pprof -http=:8080 http://localhost:6060/debug/pprof/heap
 | `TOPIC_IMAGE_PROCESSING` | Output | `image.processing.requested` |
 | `TOPIC_DLQ` | Output | `scraping.dlq` |
 
+Failure events carry the reason in `error` and the detail in `message`:
+
+| Event | `error` | When |
+| :--- | :--- | :--- |
+| `scraping.chapter.failed` | `SCRAPE_FAILED` | The chapter page could not be read. |
+| `scraping.chapter.failed` | `NO_IMAGES` | No image was found. `scraping.chapter.pages_extracted` is not published either. |
+| `scraping.chapter.failed` | `IMAGES_INCOMPLETE` | Some image failed. `scraping.chapter.completed` is only published with every image. |
+
 # 🤝 Contributors
 
 <a href="https://github.com/gatuno-manga/scrapper/graphs/contributors">
