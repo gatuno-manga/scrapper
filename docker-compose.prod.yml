@@ -1,10 +1,18 @@
 name: gatuno
 
+# The daemon's default json-file driver never rotates.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   browserless:
     image: ghcr.io/browserless/chromium:v2.55.3
     container_name: gatuno-browserless
     restart: on-failure:3
+    logging: *logging
     environment:
       - MAX_CONCURRENT_SESSIONS=10
       - CONNECTION_TIMEOUT=300000
@@ -21,6 +29,7 @@ services:
     image: ghcr.io/flaresolverr/flaresolverr:v3.5.0
     container_name: gatuno-flaresolverr
     restart: on-failure:3
+    logging: *logging
     environment:
       - LOG_LEVEL=info
     networks:
@@ -38,10 +47,31 @@ services:
       dockerfile: Dockerfile.prod
     container_name: gatuno-scraper
     restart: on-failure:3
+    logging: *logging
     env_file: .env
     environment:
       - BROWSER_URL=ws://browserless:3000
       - FLARESOLVERR_URL=http://flaresolverr:8191
+      # ~70% of the memory limit: the Playwright driver's Node process and
+      # the /tmp tmpfs are charged to the same cgroup as the Go heap.
+      - GOMEMLIMIT=360MiB
+    # Must exceed SHUTDOWN_GRACE_PERIOD (default 30s), or docker stop
+    # SIGKILLs in-flight jobs before main finishes draining them (BUG-04).
+    stop_grace_period: 40s
+    # Reaps the Playwright driver's Node child if it is ever orphaned.
+    init: true
+    read_only: true
+    # NetworkInterceptor offloads images over 5MB to os.TempDir().
+    tmpfs:
+      - /tmp:size=128m
+    cap_drop: [ALL]
+    security_opt:
+      - "no-new-privileges:true"
+    memswap_limit: 512M
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 512M, pids: 256 }
+        reservations: { memory: 192M }
     ports:
       # Loopback-only: the ops server exposes /metrics and (if PPROF_ENABLED)
       # pprof, neither of which should be reachable from outside the host.
@@ -55,12 +85,8 @@ services:
         condition: service_healthy
     networks:
       - gatuno-net
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:6060/readyz"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 15s
+    # Healthcheck: the image's HEALTHCHECK runs `/scraper healthcheck`
+    # against /readyz (distroless has no curl).
 
 networks:
   gatuno-net:

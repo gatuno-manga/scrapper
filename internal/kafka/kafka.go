@@ -17,6 +17,9 @@ type Publisher interface {
 	// entity-scoped events (e.g. all events for one chapterId) land on the
 	// same partition and are read back in publish order.
 	PublishKeyed(ctx context.Context, topic, key string, message interface{}) error
+	// PublishToPartition publishes an already encoded value to one exact
+	// partition, for replies that only the consumer of that partition awaits.
+	PublishToPartition(ctx context.Context, topic string, partition int, headers map[string][]byte, value []byte) error
 	Close() error
 }
 
@@ -26,22 +29,23 @@ type Publisher interface {
 type MessageConsumer interface {
 	Fetch(ctx context.Context) (Message, error)
 	Commit(ctx context.Context, msg Message) error
-	FetchMessage(ctx context.Context, target interface{}) (Message, error)
 	Close() error
 }
 
 // Message wraps a kafka-go message, exposing only the fields needed by handlers.
 // This avoids leaking the segmentio/kafka-go type into the application layer.
 type Message struct {
-	raw   kafka.Message
-	Topic string
-	Value []byte
+	raw     kafka.Message
+	Topic   string
+	Value   []byte
+	Headers map[string][]byte
 }
 
 // --- Producer ---
 
 type Producer struct {
 	writer *kafka.Writer
+	client *kafka.Client
 }
 
 func NewProducer(brokers []string, writeTimeout int, acks int, allowAutoTopicCreation bool) *Producer {
@@ -54,6 +58,10 @@ func NewProducer(brokers []string, writeTimeout int, acks int, allowAutoTopicCre
 			WriteTimeout:           time.Duration(writeTimeout) * time.Second,
 			RequiredAcks:           kafka.RequiredAcks(acks),
 			AllowAutoTopicCreation: allowAutoTopicCreation,
+		},
+		client: &kafka.Client{
+			Addr:    kafka.TCP(brokers...),
+			Timeout: time.Duration(writeTimeout) * time.Second,
 		},
 	}
 }
@@ -87,6 +95,31 @@ func keyedMessage(topic, key string, payload []byte) kafka.Message {
 		msg.Key = []byte(key)
 	}
 	return msg
+}
+
+// PublishToPartition goes through the client because the writer always lets
+// its balancer choose the partition: kafka-go forbids setting
+// Message.Partition on a write.
+func (p *Producer) PublishToPartition(ctx context.Context, topic string, partition int, headers map[string][]byte, value []byte) error {
+	record := kafka.Record{Value: kafka.NewBytes(value)}
+	for key, headerValue := range headers {
+		record.Headers = append(record.Headers, kafka.Header{Key: key, Value: headerValue})
+	}
+
+	res, err := p.client.Produce(ctx, &kafka.ProduceRequest{
+		Topic:        topic,
+		Partition:    partition,
+		RequiredAcks: p.writer.RequiredAcks,
+		Records:      kafka.NewRecordReader(record),
+	})
+	if err != nil {
+		return err
+	}
+	// With acks=0 the broker sends no response.
+	if res == nil {
+		return nil
+	}
+	return res.Error
 }
 
 func (p *Producer) Close() error {
@@ -132,28 +165,21 @@ func (c *Consumer) Fetch(ctx context.Context) (Message, error) {
 	if err != nil {
 		return Message{}, err
 	}
-	return Message{raw: msg, Topic: msg.Topic, Value: msg.Value}, nil
+	return newMessage(msg), nil
+}
+
+func newMessage(msg kafka.Message) Message {
+	headers := make(map[string][]byte, len(msg.Headers))
+	for _, header := range msg.Headers {
+		headers[header.Key] = header.Value
+	}
+	return Message{raw: msg, Topic: msg.Topic, Value: msg.Value, Headers: headers}
 }
 
 // Commit acknowledges that a message has been processed by committing its
 // offset back to Kafka. Call this only after successful processing.
 func (c *Consumer) Commit(ctx context.Context, msg Message) error {
 	return c.reader.CommitMessages(ctx, msg.raw)
-}
-
-// FetchMessage reads the next message and deserializes its payload into target.
-// The offset is NOT committed automatically — call Commit() after processing.
-func (c *Consumer) FetchMessage(ctx context.Context, target interface{}) (Message, error) {
-	msg, err := c.Fetch(ctx)
-	if err != nil {
-		return msg, err
-	}
-
-	if err := json.Unmarshal(msg.Value, target); err != nil {
-		return msg, err
-	}
-
-	return msg, nil
 }
 
 func (c *Consumer) Close() error {

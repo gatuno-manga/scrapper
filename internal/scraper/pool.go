@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gatuno/scraper/internal/metrics"
 	"github.com/gatuno/scraper/internal/obs"
 	"github.com/mxschmitt/playwright-go"
 )
@@ -101,14 +102,17 @@ func (p *BrowserPool) ensureBrowser(ctx context.Context) error {
 		if strings.Contains(finalURL, "?") {
 			connector = "&"
 		}
-		finalURL += fmt.Sprintf("%slaunch=%s", connector, url.QueryEscape(string(launchArgs)))
+		// Browserless closes a session when its time is up, whatever is running
+		// in it, and every job shares this one. 0 means no limit. A timeout
+		// already in the URL comes first and wins.
+		finalURL += fmt.Sprintf("%slaunch=%s&timeout=0", connector, url.QueryEscape(string(launchArgs)))
 
 		p.browser, err = p.pw.Chromium.ConnectOverCDP(finalURL)
 		if err != nil {
 			return fmt.Errorf("could not connect to browserless: %v", err)
 		}
 	} else {
-		err = playwright.Install()
+		err = playwright.Install(playwrightRunOptions())
 		if err != nil {
 			return fmt.Errorf("could not install playwright: %v", err)
 		}
@@ -130,6 +134,7 @@ func (p *BrowserPool) ensureBrowser(ctx context.Context) error {
 	p.connectedAt = time.Now()
 
 	if isReconnect {
+		metrics.BrowserReconnectsTotal.Inc()
 		obs.From(ctx).Warn("browser reconnected", "browser_url", p.browserURL, "previous_connection_age", previousAge.String())
 	} else {
 		obs.From(ctx).Info("browser connection established", "browser_url", p.browserURL)
@@ -146,30 +151,13 @@ func (p *BrowserPool) IsConnected() bool {
 	return p.browser != nil && p.browser.IsConnected()
 }
 
-func (p *BrowserPool) Acquire(ctx context.Context) (playwright.BrowserContext, error) {
-	select {
-	case p.sem <- struct{}{}:
-		if err := p.ensureBrowser(ctx); err != nil {
-			<-p.sem
-			return nil, err
-		}
-
-		bCtx, err := p.browser.NewContext(playwright.BrowserNewContextOptions{
-			UserAgent: playwright.String("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"),
-			Viewport: &playwright.Size{
-				Width:  1920,
-				Height: 1080,
-			},
-			BypassCSP:         playwright.Bool(true),
-			IgnoreHttpsErrors: playwright.Bool(true),
-		})
-		if err != nil {
-			<-p.sem
-			return nil, err
-		}
-		return bCtx, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+func defaultContextOptions() playwright.BrowserNewContextOptions {
+	return playwright.BrowserNewContextOptions{
+		UserAgent: playwright.String("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"),
+		Viewport: &playwright.Size{
+			Width:  1920,
+			Height: 1080,
+		},
 	}
 }
 
@@ -184,14 +172,17 @@ func (p *BrowserPool) NewContextWithOpts(ctx context.Context, opts playwright.Br
 
 	select {
 	case p.sem <- struct{}{}:
+		metrics.BrowserPoolInUse.Inc()
 		if err := p.ensureBrowser(ctx); err != nil {
 			<-p.sem
+			metrics.BrowserPoolInUse.Dec()
 			return nil, err
 		}
 
 		bCtx, err := p.browser.NewContext(opts)
 		if err != nil {
 			<-p.sem
+			metrics.BrowserPoolInUse.Dec()
 			return nil, err
 		}
 		return bCtx, nil
@@ -207,8 +198,9 @@ func (p *BrowserPool) Release(bCtx playwright.BrowserContext) {
 	// Drain one slot from semaphore
 	select {
 	case <-p.sem:
+		metrics.BrowserPoolInUse.Dec()
 	default:
-		// Should not happen if Acquire/Release are balanced
+		// Should not happen if NewContextWithOpts/Release are balanced
 	}
 }
 

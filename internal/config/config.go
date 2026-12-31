@@ -3,7 +3,9 @@ package config
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
 )
@@ -38,6 +40,10 @@ type Config struct {
 	OpsAddr      string
 	PprofEnabled bool
 
+	// ShutdownGracePeriod (BUG-04) bounds how long main waits for in-flight
+	// handlers to drain on SIGTERM/SIGINT before forcing exit.
+	ShutdownGracePeriod time.Duration
+
 	// Kafka Topics
 	TopicChapterRequested string
 	TopicUpdateBookRequested string
@@ -52,6 +58,7 @@ type Config struct {
 	TopicBookCompleted    string
 	TopicUpdateBookCompleted string
 	TopicCoversCompleted  string
+	TopicCoversFailed     string
 	TopicImagesCompleted  string
 	TopicDLQ             string // dead-letter queue for unprocessable messages
 	TopicBookFailed      string // failure events for new-book and update-book jobs
@@ -61,7 +68,7 @@ type Config struct {
 	}
 
 
-func LoadConfig() Config {
+func LoadConfig() (Config, error) {
 	_ = godotenv.Load()
 
 	brokers := os.Getenv("KAFKA_BROKERS")
@@ -69,36 +76,41 @@ func LoadConfig() Config {
 		brokers = "localhost:9092"
 	}
 
-	poolSize := 2
-	if ps := os.Getenv("BROWSER_POOL_SIZE"); ps != "" {
-		fmt.Sscanf(ps, "%d", &poolSize)
+	poolSize, err := getEnvInt("BROWSER_POOL_SIZE", 2)
+	if err != nil {
+		return Config{}, err
 	}
 
-	var cacheSize int64 = 100
-	if cs := os.Getenv("CACHE_MAX_SIZE_MB"); cs != "" {
-		fmt.Sscanf(cs, "%d", &cacheSize)
+	cacheSize, err := getEnvInt64("CACHE_MAX_SIZE_MB", 100)
+	if err != nil {
+		return Config{}, err
 	}
 
-	writeTimeout := 10
-	if wt := os.Getenv("KAFKA_WRITE_TIMEOUT"); wt != "" {
-		fmt.Sscanf(wt, "%d", &writeTimeout)
+	writeTimeout, err := getEnvInt("KAFKA_WRITE_TIMEOUT", 10)
+	if err != nil {
+		return Config{}, err
 	}
 
-	readTimeout := 10
-	if rt := os.Getenv("KAFKA_READ_TIMEOUT"); rt != "" {
-		fmt.Sscanf(rt, "%d", &readTimeout)
+	readTimeout, err := getEnvInt("KAFKA_READ_TIMEOUT", 10)
+	if err != nil {
+		return Config{}, err
 	}
 
-	acks := 1 // default to acks=1 (leader only)
-	if a := os.Getenv("KAFKA_REQUIRED_ACKS"); a != "" {
-		fmt.Sscanf(a, "%d", &acks)
+	acks, err := getEnvInt("KAFKA_REQUIRED_ACKS", 1) // default to acks=1 (leader only)
+	if err != nil {
+		return Config{}, err
+	}
+
+	shutdownGrace, err := getEnvDuration("SHUTDOWN_GRACE_PERIOD", 30*time.Second)
+	if err != nil {
+		return Config{}, err
 	}
 
 	endpoint := getEnv("STORAGE_ENDPOINT", "localhost:9000")
 	endpoint = strings.TrimPrefix(endpoint, "http://")
 	endpoint = strings.TrimPrefix(endpoint, "https://")
 
-	return Config{
+	cfg := Config{
 		KafkaBrokers:    strings.Split(brokers, ","),
 		KafkaGroupID:    getEnv("KAFKA_GROUP_ID", "scraper-microservice"),
 		S3Endpoint:      endpoint,
@@ -130,6 +142,8 @@ func LoadConfig() Config {
 		// via env, no rebuild required, and never expose this port publicly.
 		PprofEnabled: os.Getenv("PPROF_ENABLED") == "true",
 
+		ShutdownGracePeriod: shutdownGrace,
+
 		TopicChapterRequested: getEnv("TOPIC_CHAPTER_REQUESTED", "scraping.chapter.requested"),
 		TopicUpdateBookRequested: getEnv("TOPIC_UPDATE_BOOK_REQUESTED", "scraping.update-book.requested"),
 		TopicNewBookRequested:    getEnv("TOPIC_NEW_BOOK_REQUESTED", "scraping.new-book.requested"),
@@ -143,11 +157,46 @@ func LoadConfig() Config {
 		TopicBookCompleted:    getEnv("TOPIC_BOOK_COMPLETED", "scraping.new-book.completed"),
 		TopicUpdateBookCompleted: getEnv("TOPIC_UPDATE_BOOK_COMPLETED", "scraping.update-book.completed"),
 		TopicCoversCompleted:  getEnv("TOPIC_COVERS_COMPLETED", "scraping.covers.completed"),
+		TopicCoversFailed:     getEnv("TOPIC_COVERS_FAILED", "scraping.covers.failed"),
 		TopicImagesCompleted:  getEnv("TOPIC_IMAGES_COMPLETED", "scraping.images.completed"),
 		TopicDLQ:             getEnv("TOPIC_DLQ", "scraping.dlq"),
 		TopicBookFailed:      getEnv("TOPIC_BOOK_FAILED", "scraping.book.failed"),
 		ProcessedImagesBucket: getEnv("PROCESSED_IMAGES_BUCKET", "books"),
 	}
+
+	if err := cfg.validate(); err != nil {
+		return Config{}, err
+	}
+
+	return cfg, nil
+}
+
+// validate rejects configuration values that would otherwise fail silently
+// or hang the service (e.g. BROWSER_POOL_SIZE=0 makes the browser-pool
+// semaphore permanently unacquirable).
+func (c Config) validate() error {
+	if c.BrowserPoolSize < 1 {
+		return fmt.Errorf("BROWSER_POOL_SIZE must be >= 1, got %d", c.BrowserPoolSize)
+	}
+	if c.CacheMaxSizeMB < 1 {
+		return fmt.Errorf("CACHE_MAX_SIZE_MB must be >= 1, got %d", c.CacheMaxSizeMB)
+	}
+	if c.KafkaWriteTimeout < 1 {
+		return fmt.Errorf("KAFKA_WRITE_TIMEOUT must be >= 1, got %d", c.KafkaWriteTimeout)
+	}
+	if c.KafkaReadTimeout < 1 {
+		return fmt.Errorf("KAFKA_READ_TIMEOUT must be >= 1, got %d", c.KafkaReadTimeout)
+	}
+	if c.KafkaRequiredAcks != -1 && c.KafkaRequiredAcks != 0 && c.KafkaRequiredAcks != 1 {
+		return fmt.Errorf("KAFKA_REQUIRED_ACKS must be -1, 0, or 1, got %d", c.KafkaRequiredAcks)
+	}
+	if len(c.KafkaBrokers) == 0 || c.KafkaBrokers[0] == "" {
+		return fmt.Errorf("KAFKA_BROKERS must not be empty")
+	}
+	if c.ShutdownGracePeriod < 1*time.Second {
+		return fmt.Errorf("SHUTDOWN_GRACE_PERIOD must be >= 1s, got %s", c.ShutdownGracePeriod)
+	}
+	return nil
 }
 
 func getEnv(key, fallback string) string {
@@ -155,4 +204,40 @@ func getEnv(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func getEnvInt(key string, fallback int) (int, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s=%q: %w", key, v, err)
+	}
+	return n, nil
+}
+
+func getEnvInt64(key string, fallback int64) (int64, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback, nil
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s=%q: %w", key, v, err)
+	}
+	return n, nil
+}
+
+func getEnvDuration(key string, fallback time.Duration) (time.Duration, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s=%q: %w", key, v, err)
+	}
+	return d, nil
 }

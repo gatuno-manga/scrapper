@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/gatuno/scraper/internal/obs"
@@ -49,14 +51,27 @@ func (s *S3Client) EnsureBucket(ctx context.Context, bucketName string) error {
 	return nil
 }
 
-func (s *S3Client) Upload(ctx context.Context, bucketName, objectName string, data []byte, contentType string) (string, error) {
+// imageContentType never returns a type that a browser would run, since the
+// data comes from the scraped site.
+func imageContentType(data []byte) string {
+	if detected := http.DetectContentType(data); strings.HasPrefix(detected, "image/") {
+		return detected
+	}
+	// net/http does not know AVIF, which many sites serve.
+	if len(data) >= 12 && (string(data[4:12]) == "ftypavif" || string(data[4:12]) == "ftypavis") {
+		return "image/avif"
+	}
+	return "application/octet-stream"
+}
+
+func (s *S3Client) Upload(ctx context.Context, bucketName, objectName string, data []byte) (string, error) {
 	if err := s.EnsureBucket(ctx, bucketName); err != nil {
 		return "", err
 	}
 
 	reader := bytes.NewReader(data)
 	_, err := s.client.PutObject(ctx, bucketName, objectName, reader, int64(len(data)), minio.PutObjectOptions{
-		ContentType: contentType,
+		ContentType: imageContentType(data),
 	})
 	if err != nil {
 		return "", fmt.Errorf("failed to upload object: %w", err)

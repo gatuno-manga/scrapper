@@ -100,15 +100,18 @@ type ScrapingChapterFailed struct {
 
 type ImageProcessingRequested struct {
 	RawPath      string `json:"rawPath"`
+	OriginalURL  string `json:"originalUrl,omitempty"`
 	TargetBucket string `json:"targetBucket"`
 	TargetPath   string `json:"targetPath"`
 	IsBackfill   bool   `json:"isBackfill"`
+	Widths       []int  `json:"widths,omitempty"`
 }
 
 type ScrapingTestRequest struct {
-	TargetURL       string `json:"targetUrl"`
-	Script          string `json:"script"`
-	UseFlareSolverr bool   `json:"useFlareSolverr"`
+	TargetURL        string `json:"targetUrl"`
+	Script           string `json:"script"`
+	UseFlareSolverr  bool   `json:"useFlareSolverr"`
+	CloudflareBypass bool   `json:"cloudflareBypass"`
 }
 
 type ScrapingUpdateBookRequest struct {
@@ -208,17 +211,34 @@ type ScrapingCoversRequest struct {
 	WebsiteConfig *WebsiteConfig `json:"websiteConfig,omitempty"`
 	UploadTarget UploadTarget   `json:"uploadTarget"`
 	Covers       []CoverInfo    `json:"images"` // Mapped from images
+	Widths       []int          `json:"widths,omitempty"`
+}
+
+type ScrapingCoverResult struct {
+	OriginalURL string `json:"originalUrl"`
+	Path        string `json:"path"`
 }
 
 type ScrapingCoversCompleted struct {
-	JobID   string   `json:"jobId"`
-	BookID  string   `json:"bookId"`
-	Results []string `json:"results"` // S3 Paths (raw)
+	JobID   string                `json:"jobId"`
+	BookID  string                `json:"bookId"`
+	Results []ScrapingCoverResult `json:"results"`
+}
+
+// ScrapingCoversFailed is published instead of ScrapingCoversCompleted when no
+// cover of the request was stored.
+type ScrapingCoversFailed struct {
+	JobID   string `json:"jobId"`
+	BookID  string `json:"bookId"`
+	Error   string `json:"error"`
+	Message string `json:"message"`
 }
 
 type ScrapingImagesRequest struct {
 	JobID        string       `json:"jobId"`
 	EntityID     string       `json:"entityId"`
+	Source       string       `json:"source"`
+	Format       string       `json:"format"`
 	WebsiteID    string         `json:"websiteId"`
 	WebsiteConfig *WebsiteConfig `json:"websiteConfig,omitempty"`
 	UploadTarget UploadTarget   `json:"uploadTarget"`

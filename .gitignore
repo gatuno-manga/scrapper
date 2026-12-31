@@ -2,7 +2,7 @@
 bin/
 tmp/
 main
-cli
+/cli
 
 # Environment
 .env

@@ -18,6 +18,9 @@ services:
             - tmp/
     env_file:
       - .env
+    environment:
+      - BROWSER_URL=ws://browserless:3000
+      - FLARESOLVERR_URL=http://flaresolverr:8191
     ports:
       - "6060:6060"
     depends_on:
@@ -49,6 +52,9 @@ services:
   flaresolverr:
     image: ghcr.io/flaresolverr/flaresolverr:v3.5.0
     container_name: scraping-flaresolverr
+    ports:
+      # Loopback-only: FlareSolverr has no authentication and opens any URL.
+      - "127.0.0.1:8191:8191"
     environment:
       - LOG_LEVEL=info
     networks:

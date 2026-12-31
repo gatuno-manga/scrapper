@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gatuno/scraper/internal/flaresolverr"
 	"github.com/gatuno/scraper/internal/models"
 	"github.com/gatuno/scraper/internal/obs"
 	"github.com/gatuno/scraper/internal/ratelimit"
@@ -23,15 +24,31 @@ type Scraper struct {
 	cacheMaxSize int64
 	limiter      ratelimit.RateLimiter
 	semaphore    ratelimit.Semaphore
+	flareSolverr *flaresolverr.Client
+
+	pageWorkLimit time.Duration
 }
 
-func NewScraper(pool *BrowserPool, cacheMaxSize int64, limiter ratelimit.RateLimiter, semaphore ratelimit.Semaphore) *Scraper {
+func NewScraper(pool *BrowserPool, cacheMaxSize int64, limiter ratelimit.RateLimiter, semaphore ratelimit.Semaphore, flareSolverr *flaresolverr.Client) *Scraper {
 	return &Scraper{
 		pool:         pool,
 		cacheMaxSize: cacheMaxSize,
 		limiter:      limiter,
 		semaphore:    semaphore,
+		flareSolverr: flareSolverr,
+
+		pageWorkLimit: 5 * time.Minute,
 	}
+}
+
+// limitPageWork closes the context if the returned timer is not stopped in time.
+// Evaluate has no timeout, so a script that never yields, or that waits for
+// something that never comes, would otherwise block the job forever.
+func (s *Scraper) limitPageWork(ctx context.Context, bCtx playwright.BrowserContext, targetURL string) *time.Timer {
+	return time.AfterFunc(s.pageWorkLimit, func() {
+		obs.From(ctx).Error("page took too long, closing it", "target_url", targetURL, "limit", s.pageWorkLimit)
+		bCtx.Close()
+	})
 }
 
 func extractDomain(targetUrl string) string {
@@ -76,31 +93,18 @@ async (options) => {
 }
 `
 
-func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterRequest, config models.WebsiteConfig) (string, []string, <-chan ImageResult, func(), error) {
+func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterRequest, config models.WebsiteConfig, timings *PhaseTimings) (string, []string, <-chan ImageResult, func(), error) {
 	domain := extractDomain(req.TargetURL)
+	semWaitStart := time.Now()
 	releaseSem, err := s.semaphore.Acquire(ctx, domain)
+	if timings != nil {
+		timings.SemWaitMs = time.Since(semWaitStart).Milliseconds()
+	}
 	if err != nil {
 		return "", nil, nil, func() {}, err
 	}
 
-	var bCtx playwright.BrowserContext
-
-	customUA := config.Headers["User-Agent"]
-	if config.ProxyURL != "" || customUA != "" {
-		opts := playwright.BrowserNewContextOptions{}
-		if config.ProxyURL != "" {
-			opts.Proxy = &playwright.Proxy{
-				Server: config.ProxyURL,
-			}
-		}
-		if customUA != "" {
-			opts.UserAgent = playwright.String(customUA)
-		}
-		bCtx, err = s.pool.NewContextWithOpts(ctx, opts)
-	} else {
-		bCtx, err = s.pool.Acquire(ctx)
-	}
-
+	bCtx, config, err := s.newContext(ctx, req.TargetURL, config, timings)
 	if err != nil {
 		releaseSem()
 		return "", nil, nil, func() {}, err
@@ -117,17 +121,35 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 		return "", nil, nil, func() {}, err
 	}
 
+	pageWork := s.limitPageWork(ctx, bCtx, req.TargetURL)
+
 	// Wrap cleanup to close page as well
 	origCleanup := cleanup
 	cleanup = func() {
+		pageWork.Stop()
 		page.Close()
 		origCleanup()
 	}
 
 	interceptedImages := &sync.Map{}
-	if err := s.preparePage(ctx, page, bCtx, config, req.TargetURL, interceptedImages); err != nil {
+	prepareStart := time.Now()
+	err = s.preparePage(ctx, page, bCtx, config, req.TargetURL, interceptedImages, timings)
+	if timings != nil {
+		// PrepareMs excludes NavMs (recorded inside preparePage) so the two
+		// phases sum to the actual wall time spent in preparePage, matching
+		// the nav|prepare split in the wide completion event.
+		timings.PrepareMs = time.Since(prepareStart).Milliseconds() - timings.NavMs
+	}
+	if err != nil {
 		cleanup()
 		return "", nil, nil, func() {}, err
+	}
+
+	if config.UseScreenshotMode {
+		if err := applyViewport(page); err != nil {
+			cleanup()
+			return "", nil, nil, func() {}, err
+		}
 	}
 
 	titleSelector := config.ChapterTitleSelector
@@ -152,11 +174,15 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 		return "", nil, nil, func() {}, fmt.Errorf("images selector is empty (not found in website config or chapter request)")
 	}
 
+	scrollStart := time.Now()
 	_, err = page.Evaluate(aggressiveScrollJS, map[string]interface{}{
 		"scrollPauseMs":   1500,
 		"stabilityChecks": 3,
 		"imageSelector":   imagesSelector,
 	})
+	if timings != nil {
+		timings.ScrollMs = time.Since(scrollStart).Milliseconds()
+	}
 	if err != nil {
 		obs.From(ctx).Warn("scroll failed", "error", err)
 	}
@@ -174,10 +200,17 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 	}
 	obs.From(ctx).Info("found images via selectors", "count", count)
 
-	imageUrls := make([]string, 0, count)
-	for i := 0; i < count; i++ {
-		img := imageLocators.Nth(i)
-		srcI, _ := img.Evaluate(`node => {
+	if config.UseScreenshotMode {
+		// The chapter handler indexes the URLs by ImageResult.Index, so there
+		// is one per element even though none of them has a URL.
+		// A chapter has any number of elements, so the limit is for each of them.
+		restartLimit := func() { pageWork.Reset(s.pageWorkLimit) }
+		return scrapedTitle, make([]string, count), captureElements(ctx, imageLocators, count, restartLimit), cleanup, nil
+	}
+
+	extractStart := time.Now()
+	// In one call, so that the page cannot change or freeze halfway.
+	srcs, err := imageLocators.EvaluateAll(`nodes => nodes.map(node => {
 			const attrs = ['data-src', 'data-lazy-src', 'data-aload', 'data-original'];
 			let targetUrl = '';
 			for (let attr of attrs) {
@@ -202,14 +235,26 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 				}
 			}
 			return '';
-		}`, nil)
-		
+		})`)
+	if err != nil {
+		cleanup()
+		return "", nil, nil, func() {}, err
+	}
+	srcList, _ := srcs.([]interface{})
+	imageUrls := make([]string, 0, len(srcList))
+	for _, srcI := range srcList {
 		src, _ := srcI.(string)
 		if src != "" {
 			imageUrls = append(imageUrls, src)
 		}
 	}
 
+	if timings != nil {
+		timings.ExtractMs = time.Since(extractStart).Milliseconds()
+	}
+
+	// The downloads need the context, but nothing from the page.
+	pageWork.Stop()
 	results := s.ScrapeBatchImages(ctx, page, config, imageUrls, interceptedImages)
 	return scrapedTitle, imageUrls, results, cleanup, nil
 }
@@ -240,6 +285,12 @@ func (s *Scraper) ScrapeBatchImages(ctx context.Context, page playwright.Page, c
 
 		var wg sync.WaitGroup
 		client := &http.Client{Timeout: 30 * time.Second}
+		if config.ProxyURL != "" {
+			transport := http.DefaultTransport.(*http.Transport).Clone()
+			transport.Proxy = func(*http.Request) (*url.URL, error) { return parseProxyURL(config.ProxyURL) }
+			defer transport.CloseIdleConnections()
+			client.Transport = transport
+		}
 
 		for w := 0; w < numWorkers; w++ {
 			wg.Add(1)
@@ -402,7 +453,7 @@ func (s *Scraper) scrapeBookPage(ctx context.Context, in bookScrapeInput) (model
 	}
 	defer releaseSem()
 
-	bCtx, err := s.pool.Acquire(ctx)
+	bCtx, config, err := s.newContext(ctx, in.TargetURL, in.WebsiteConfig, nil)
 	if err != nil {
 		return models.ScrapingBookCompleted{}, err
 	}
@@ -413,8 +464,9 @@ func (s *Scraper) scrapeBookPage(ctx context.Context, in bookScrapeInput) (model
 		return models.ScrapingBookCompleted{}, err
 	}
 	defer page.Close()
+	defer s.limitPageWork(ctx, bCtx, in.TargetURL).Stop()
 
-	if err := s.preparePage(ctx, page, bCtx, in.WebsiteConfig, in.TargetURL, nil); err != nil {
+	if err := s.preparePage(ctx, page, bCtx, config, in.TargetURL, nil, nil); err != nil {
 		return models.ScrapingBookCompleted{}, err
 	}
 
@@ -522,7 +574,7 @@ func (s *Scraper) ScrapeCovers(ctx context.Context, req models.ScrapingCoversReq
 		return res, func() {}
 	}
 
-	bCtx, err := s.pool.Acquire(ctx)
+	bCtx, config, err := s.newContext(ctx, req.TargetURL, config, nil)
 	if err != nil {
 		releaseSem()
 		res := make(chan ImageResult, 1)
@@ -542,7 +594,10 @@ func (s *Scraper) ScrapeCovers(ctx context.Context, req models.ScrapingCoversReq
 	}
 
 	interceptedImages := &sync.Map{}
-	if err := s.preparePage(ctx, page, bCtx, config, req.TargetURL, interceptedImages); err != nil {
+	pageWork := s.limitPageWork(ctx, bCtx, req.TargetURL)
+	err = s.preparePage(ctx, page, bCtx, config, req.TargetURL, interceptedImages, nil)
+	pageWork.Stop()
+	if err != nil {
 		page.Close()
 		s.pool.Release(bCtx)
 		releaseSem()
@@ -578,7 +633,7 @@ func (s *Scraper) ScrapeImages(ctx context.Context, req models.ScrapingImagesReq
 		return res, func() {}
 	}
 
-	bCtx, err := s.pool.Acquire(ctx)
+	bCtx, config, err := s.newContext(ctx, targetURL, config, nil)
 	if err != nil {
 		releaseSem()
 		res := make(chan ImageResult, 1)
@@ -598,7 +653,10 @@ func (s *Scraper) ScrapeImages(ctx context.Context, req models.ScrapingImagesReq
 	}
 
 	interceptedImages := &sync.Map{}
-	if err := s.preparePage(ctx, page, bCtx, config, targetURL, interceptedImages); err != nil {
+	pageWork := s.limitPageWork(ctx, bCtx, targetURL)
+	err = s.preparePage(ctx, page, bCtx, config, targetURL, interceptedImages, nil)
+	pageWork.Stop()
+	if err != nil {
 		page.Close()
 		s.pool.Release(bCtx)
 		releaseSem()
@@ -623,7 +681,7 @@ func (s *Scraper) ExecuteTestScript(ctx context.Context, req models.ScrapingTest
 	}
 	defer releaseSem()
 
-	bCtx, err := s.pool.Acquire(ctx)
+	bCtx, config, err := s.newContext(ctx, req.TargetURL, models.WebsiteConfig{UseFlareSolverr: req.UseFlareSolverr, CloudflareBypass: req.CloudflareBypass}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -634,15 +692,16 @@ func (s *Scraper) ExecuteTestScript(ctx context.Context, req models.ScrapingTest
 		return nil, err
 	}
 	defer page.Close()
+	defer s.limitPageWork(ctx, bCtx, req.TargetURL).Stop()
 
-	if err := s.preparePage(ctx, page, bCtx, models.WebsiteConfig{}, req.TargetURL, nil); err != nil {
+	if err := s.preparePage(ctx, page, bCtx, config, req.TargetURL, nil, nil); err != nil {
 		return nil, err
 	}
 
 	return page.Evaluate(req.Script)
 }
 
-func (s *Scraper) preparePage(ctx context.Context, page playwright.Page, bCtx playwright.BrowserContext, config models.WebsiteConfig, targetURL string, interceptedImages *sync.Map) error {
+func (s *Scraper) preparePage(ctx context.Context, page playwright.Page, bCtx playwright.BrowserContext, config models.WebsiteConfig, targetURL string, interceptedImages *sync.Map, timings *PhaseTimings) error {
 	// Add console listener with noise filtering
 	page.On("console", func(msg playwright.ConsoleMessage) {
 		text := msg.Text()
@@ -711,9 +770,14 @@ func (s *Scraper) preparePage(ctx context.Context, page playwright.Page, bCtx pl
 		page.SetExtraHTTPHeaders(config.Headers)
 	}
 
+	if ua := userAgent(config.Headers); ua != "" {
+		if err := overrideUserAgent(bCtx, page, ua); err != nil {
+			obs.From(ctx).Warn("user agent override failed", "target_url", targetURL, "error", err)
+		}
+	}
+
 	// Inject Cookies with enhanced attributes
 	if len(config.Cookies) > 0 {
-		var playwrightCookies []playwright.OptionalCookie
 		for _, c := range config.Cookies {
 			path := c.Path
 			if path == "" {
@@ -735,9 +799,12 @@ func (s *Scraper) preparePage(ctx context.Context, page playwright.Page, bCtx pl
 				ss := playwright.SameSiteAttribute(c.SameSite)
 				cookie.SameSite = &ss
 			}
-			playwrightCookies = append(playwrightCookies, cookie)
+			// One call per cookie: Playwright rejects the whole list when one
+			// entry is invalid, and a bad site cookie would drop the clearance.
+			if err := bCtx.AddCookies([]playwright.OptionalCookie{cookie}); err != nil {
+				obs.From(ctx).Warn("cookie injection failed", "target_url", targetURL, "cookie", c.Name, "error", err)
+			}
 		}
-		bCtx.AddCookies(playwrightCookies)
 	}
 	timeout := 60000.0
 	if config.EnableAdaptiveTimeouts && config.TimeoutMultipliers.Medium > 0 {
@@ -745,10 +812,14 @@ func (s *Scraper) preparePage(ctx context.Context, page playwright.Page, bCtx pl
 	}
 
 	obs.From(ctx).Info("navigating", "target_url", targetURL)
+	navStart := time.Now()
 	_, err := page.Goto(targetURL, playwright.PageGotoOptions{
 		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
 		Timeout:   playwright.Float(timeout),
 	})
+	if timings != nil {
+		timings.NavMs = time.Since(navStart).Milliseconds()
+	}
 	if err != nil {
 		obs.From(ctx).Error("navigation failed", "target_url", targetURL, "error", err)
 		return err
