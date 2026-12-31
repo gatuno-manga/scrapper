@@ -68,7 +68,7 @@ func main() {
 	defer pool.Close()
 
 	limiter := ratelimit.NewRedisRateLimiter(rdb)
-	semaphore := ratelimit.NewRedisSemaphore(rdb, 2) // Max 2 browsers per domain globally
+	semaphore := ratelimit.NewRedisSemaphore(rdb, 2) // Max 2 browsers per domain globally, unless the site sets concurrencyLimit
 
 	// Scraper
 	engine := scraper.NewScraper(pool, cfg.CacheMaxSizeMB*1024*1024, limiter, semaphore, flaresolverr.NewClient(cfg.FlareSolverrURL))

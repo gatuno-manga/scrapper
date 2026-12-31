@@ -102,7 +102,7 @@ async (options) => {
 func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterRequest, config models.WebsiteConfig, timings *PhaseTimings) (string, []string, <-chan ImageResult, func(), error) {
 	domain := extractDomain(req.TargetURL)
 	semWaitStart := time.Now()
-	releaseSem, err := s.semaphore.Acquire(ctx, domain)
+	releaseSem, err := s.semaphore.Acquire(ctx, domain, config.ConcurrencyLimit)
 	if timings != nil {
 		timings.SemWaitMs = time.Since(semWaitStart).Milliseconds()
 	}
@@ -467,7 +467,7 @@ type bookScrapeInput struct {
 // script and returns a parsed ScrapingBookCompleted result.
 func (s *Scraper) scrapeBookPage(ctx context.Context, in bookScrapeInput) (models.ScrapingBookCompleted, error) {
 	domain := extractDomain(in.TargetURL)
-	releaseSem, err := s.semaphore.Acquire(ctx, domain)
+	releaseSem, err := s.semaphore.Acquire(ctx, domain, in.WebsiteConfig.ConcurrencyLimit)
 	if err != nil {
 		return models.ScrapingBookCompleted{}, err
 	}
@@ -586,7 +586,7 @@ func (s *Scraper) ScrapeNewBook(ctx context.Context, req models.ScrapingNewBookR
 
 func (s *Scraper) ScrapeCovers(ctx context.Context, req models.ScrapingCoversRequest, config models.WebsiteConfig) (<-chan ImageResult, func()) {
 	domain := extractDomain(req.TargetURL)
-	releaseSem, err := s.semaphore.Acquire(ctx, domain)
+	releaseSem, err := s.semaphore.Acquire(ctx, domain, config.ConcurrencyLimit)
 	if err != nil {
 		res := make(chan ImageResult, 1)
 		res <- ImageResult{Error: err}
@@ -645,7 +645,7 @@ func (s *Scraper) ScrapeImages(ctx context.Context, req models.ScrapingImagesReq
 		targetURL = req.ImageURLs[0]
 	}
 	domain := extractDomain(targetURL)
-	releaseSem, err := s.semaphore.Acquire(ctx, domain)
+	releaseSem, err := s.semaphore.Acquire(ctx, domain, config.ConcurrencyLimit)
 	if err != nil {
 		res := make(chan ImageResult, 1)
 		res <- ImageResult{Error: err}
@@ -695,7 +695,7 @@ func (s *Scraper) ScrapeImages(ctx context.Context, req models.ScrapingImagesReq
 
 func (s *Scraper) ExecuteTestScript(ctx context.Context, req models.ScrapingTestRequest) (interface{}, error) {
 	domain := extractDomain(req.TargetURL)
-	releaseSem, err := s.semaphore.Acquire(ctx, domain)
+	releaseSem, err := s.semaphore.Acquire(ctx, domain, 0)
 	if err != nil {
 		return nil, err
 	}

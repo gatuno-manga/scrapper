@@ -27,7 +27,7 @@ func TestRedisSemaphore_KeepsTheSlotUntilRelease(t *testing.T) {
 	t.Parallel()
 	sem, server := newTestSemaphore(t)
 	jobCtx, cancelJob := context.WithCancel(context.Background())
-	release, err := sem.Acquire(jobCtx, "example.com")
+	release, err := sem.Acquire(jobCtx, "example.com", 0)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
 	}
@@ -42,7 +42,7 @@ func TestRedisSemaphore_KeepsTheSlotUntilRelease(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
-	if _, err := sem.Acquire(ctx, "example.com"); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := sem.Acquire(ctx, "example.com", 0); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("second Acquire while the slot is held: got %v, want deadline exceeded", err)
 	}
 
@@ -50,7 +50,7 @@ func TestRedisSemaphore_KeepsTheSlotUntilRelease(t *testing.T) {
 
 	ctx, cancel = context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
-	if _, err := sem.Acquire(ctx, "example.com"); err != nil {
+	if _, err := sem.Acquire(ctx, "example.com", 0); err != nil {
 		t.Errorf("Acquire after the release: %v", err)
 	}
 }
@@ -58,7 +58,7 @@ func TestRedisSemaphore_KeepsTheSlotUntilRelease(t *testing.T) {
 func TestRedisSemaphore_ReleaseStopsRenewing(t *testing.T) {
 	t.Parallel()
 	sem, server := newTestSemaphore(t)
-	release, err := sem.Acquire(context.Background(), "example.com")
+	release, err := sem.Acquire(context.Background(), "example.com", 0)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
 	}
@@ -79,9 +79,93 @@ func TestRedisSemaphore_DeadHolderLosesTheSlot(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	release, err := sem.Acquire(ctx, "example.com")
+	release, err := sem.Acquire(ctx, "example.com", 0)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
 	}
 	release()
+}
+
+func TestSemaphore_HonoursTheLimitOfTheCaller(t *testing.T) {
+	t.Parallel()
+	redisSemaphore, server := newTestSemaphore(t)
+	otherRdb := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { otherRdb.Close() })
+	memory := NewMemorySemaphore(1)
+	tests := []struct {
+		name     string
+		sem      Semaphore
+		replica  Semaphore
+		limit    int
+		wantFree int
+	}{
+		{"redis/default", redisSemaphore, NewRedisSemaphore(otherRdb, 1), 0, 1},
+		{"redis/site", redisSemaphore, NewRedisSemaphore(otherRdb, 1), 3, 3},
+		{"memory/default", memory, memory, 0, 1},
+		{"memory/site", memory, memory, 3, 3},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			domain := tt.name
+			releases := []func(){}
+			for i := range tt.wantFree {
+				sem := []Semaphore{tt.sem, tt.replica}[i%2]
+				release, ok, err := sem.TryAcquire(ctx, domain, tt.limit)
+				if err != nil || !ok {
+					t.Fatalf("slot %d of %d: ok = %t, error = %v", i+1, tt.wantFree, ok, err)
+				}
+				releases = append(releases, release)
+			}
+
+			if _, ok, err := tt.replica.TryAcquire(ctx, domain, tt.limit); ok || err != nil {
+				t.Errorf("slot above the limit: ok = %t, error = %v", ok, err)
+			}
+			if _, ok, err := tt.sem.TryAcquire(ctx, "other"+domain, tt.limit); !ok || err != nil {
+				t.Errorf("slot of another domain: ok = %t, error = %v", ok, err)
+			}
+			releases[0]()
+			if _, ok, err := tt.replica.TryAcquire(ctx, domain, tt.limit); !ok || err != nil {
+				t.Errorf("released slot: ok = %t, error = %v", ok, err)
+			}
+		})
+	}
+}
+
+// The chapter dispatcher tries again as soon as a slot is free. A book of the
+// same site, which retries every 3s, would never get one.
+func TestRedisSemaphore_TryAcquireYieldsToAWaitingJob(t *testing.T) {
+	t.Parallel()
+	sem, _ := newTestSemaphore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	release, err := sem.Acquire(ctx, "example.com", 0)
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	acquired := make(chan func(), 1)
+	go func() {
+		release, err := sem.Acquire(ctx, "example.com", 0)
+		if err != nil {
+			t.Errorf("waiting Acquire: %v", err)
+		}
+		acquired <- release
+	}()
+	time.Sleep(200 * time.Millisecond)
+	release()
+
+	for {
+		select {
+		case release := <-acquired:
+			release()
+			if _, ok, err := sem.TryAcquire(ctx, "example.com", 0); !ok || err != nil {
+				t.Errorf("TryAcquire with nobody waiting: ok = %t, error = %v", ok, err)
+			}
+			return
+		case <-time.After(10 * time.Millisecond):
+			if _, ok, _ := sem.TryAcquire(ctx, "example.com", 0); ok && len(acquired) == 0 {
+				t.Fatal("TryAcquire took the slot of the waiting job")
+			}
+		}
+	}
 }
