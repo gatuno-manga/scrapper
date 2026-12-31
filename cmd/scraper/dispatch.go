@@ -55,6 +55,10 @@ type chapterJob struct {
 	msg        kafka.Message
 	receivedAt time.Time
 
+	// Read when the chapter starts, since it can wait for hours.
+	config    models.WebsiteConfig
+	configErr error
+
 	// interrupted is set by process when the shutdown left the chapter without
 	// an answer. Its offset is not committed, so that it runs again.
 	interrupted bool
@@ -216,10 +220,9 @@ func (d *chapterDispatcher) startReady(ctx, jobsCtx context.Context) (retry <-ch
 
 func (d *chapterDispatcher) startNext(jobsCtx context.Context, q *domainQueue) bool {
 	job := q.jobs[0]
-	// Not read when the chapter arrives, since it can wait for hours. Without the
-	// config, the chapter fails as soon as it starts.
-	wc, _ := fetchWebsiteConfig(jobsCtx, d.rdb, job.req.WebsiteID, job.req.WebsiteConfig)
-	releaseSlot, ok, err := d.engine.TryReserveDomain(jobsCtx, job.req.TargetURL, wc.ConcurrencyLimit)
+	// On an error, the chapter fails as soon as it starts.
+	job.config, job.configErr = fetchWebsiteConfig(jobsCtx, d.rdb, job.req.WebsiteID, job.req.WebsiteConfig)
+	releaseSlot, ok, err := d.engine.TryReserveDomain(jobsCtx, job.req.TargetURL, job.config.ConcurrencyLimit)
 	if err != nil {
 		obs.From(jobsCtx).Warn("failed to reserve a slot of the domain, trying again", "domain", q.domain, "error", err)
 	}

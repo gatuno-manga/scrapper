@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -533,4 +534,52 @@ func TestHandleChapterRequests_NewLimitAppliesToWaitingChapters(t *testing.T) {
 	if n := engine.maxActive["a.test"]; n > 1 {
 		t.Errorf("%d chapters at once, want 1", n)
 	}
+}
+
+// failingGet makes the nth GET fail, as a timeout would.
+type failingGet struct{ nth, gets atomic.Int64 }
+
+func (*failingGet) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (*failingGet) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func (h *failingGet) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() == "get" && h.gets.Add(1) == h.nth.Load() {
+			err := errors.New("i/o timeout")
+			cmd.SetErr(err)
+			return err
+		}
+		return next(ctx, cmd)
+	}
+}
+
+// Without its config, a chapter must not run with the default limit, which is
+// higher than the one of this site.
+func TestHandleChapterRequests_UnreadConfigDoesNotExceedTheLimit(t *testing.T) {
+	server := miniredis.RunT(t)
+	server.Set("website:config:site", `{"concurrencyLimit":1}`)
+	rdb := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { rdb.Close() })
+	hook := &failingGet{}
+	hook.nth.Store(2)
+	rdb.AddHook(hook)
+	step := make(chan struct{})
+	engine := newSiteScraper(func(context.Context, string) error { <-step; return nil })
+	var messages []kafka.Message
+	for i := range 2 {
+		messages = append(messages, kafka.Message{Value: fmt.Appendf(nil,
+			`{"chapterId":"c%d","targetUrl":"https://a.test/c","websiteId":"site","uploadTarget":{"bucket":"processing"}}`, i)})
+	}
+
+	consumer, producer, stop := startChapterHandler(t, engine, rdb, testConfig, messages...)
+	eventually(t, "the failed read", func() bool { return hook.gets.Load() >= 2 && len(producer.topics()) > 0 })
+	if got := engine.startedChapters(); len(got) != 1 {
+		t.Errorf("chapters %v at once, want one", got)
+	}
+	close(step)
+	eventually(t, "the commits", func() bool { _, offsets := consumer.state(); return len(offsets) > 0 && offsets[len(offsets)-1] == 1 })
+	stop()
 }

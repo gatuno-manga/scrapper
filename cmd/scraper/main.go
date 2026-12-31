@@ -333,8 +333,8 @@ func handleChapterRequests(ctx context.Context, consumer kafka.MessageConsumer, 
 				})
 			}
 
-			wc, err := fetchWebsiteConfig(jobCtx, rdb, req.WebsiteID, req.WebsiteConfig)
-			if err != nil {
+			wc := job.config
+			if err := job.configErr; err != nil {
 				obs.From(jobCtx).Error("failed to fetch website config", "error", err)
 				sendToDLQ(jobCtx, producer, cfg.TopicDLQ, cfg.TopicChapterRequested, msg.Value, err)
 				return
