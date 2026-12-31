@@ -65,6 +65,25 @@ func extractDomain(targetUrl string) string {
 	return "global"
 }
 
+// DomainOf returns the domain whose slots a job for targetURL takes.
+func DomainOf(targetURL string) string {
+	return extractDomain(targetURL)
+}
+
+// TryReserveDomain takes a slot of the domain of targetURL, or returns false if
+// it has none free. Pass the slot to ScrapeChapter with WithDomainSlot.
+func (s *Scraper) TryReserveDomain(ctx context.Context, targetURL string, limit int) (release func(), ok bool, err error) {
+	return s.semaphore.TryAcquire(ctx, DomainOf(targetURL), limit)
+}
+
+type domainSlotKey struct{}
+
+// WithDomainSlot makes ScrapeChapter use, and release, a slot its caller already
+// has, instead of waiting for one.
+func WithDomainSlot(ctx context.Context, release func()) context.Context {
+	return context.WithValue(ctx, domainSlotKey{}, release)
+}
+
 type ImageResult struct {
 	Index int
 	Data  []byte
@@ -102,7 +121,11 @@ async (options) => {
 func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterRequest, config models.WebsiteConfig, timings *PhaseTimings) (string, []string, <-chan ImageResult, func(), error) {
 	domain := extractDomain(req.TargetURL)
 	semWaitStart := time.Now()
-	releaseSem, err := s.semaphore.Acquire(ctx, domain, config.ConcurrencyLimit)
+	releaseSem, reserved := ctx.Value(domainSlotKey{}).(func())
+	var err error
+	if !reserved {
+		releaseSem, err = s.semaphore.Acquire(ctx, domain, config.ConcurrencyLimit)
+	}
 	if timings != nil {
 		timings.SemWaitMs = time.Since(semWaitStart).Milliseconds()
 	}
@@ -131,11 +154,11 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 
 	// Wrap cleanup to close page as well
 	origCleanup := cleanup
-	cleanup = func() {
+	cleanup = sync.OnceFunc(func() {
 		pageWork.Stop()
 		page.Close()
 		origCleanup()
-	}
+	})
 
 	if config.ChapterExtractScript != "" {
 		extractStart := time.Now()
@@ -148,7 +171,7 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 			return "", nil, nil, func() {}, err
 		}
 		pageWork.Stop()
-		return "", imageUrls, s.ScrapeBatchImages(ctx, page, config, imageUrls, nil), cleanup, nil
+		return "", imageUrls, cleanupWhenDone(s.ScrapeBatchImages(ctx, page, config, imageUrls, nil), cleanup), cleanup, nil
 	}
 
 	interceptedImages := &sync.Map{}
@@ -225,7 +248,7 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 		// is one per element even though none of them has a URL.
 		// A chapter has any number of elements, so the limit is for each of them.
 		restartLimit := func() { pageWork.Reset(s.pageWorkLimit) }
-		return scrapedTitle, make([]string, count), captureElements(ctx, imageLocators, count, restartLimit), cleanup, nil
+		return scrapedTitle, make([]string, count), cleanupWhenDone(captureElements(ctx, imageLocators, count, restartLimit), cleanup), cleanup, nil
 	}
 
 	extractStart := time.Now()
@@ -276,7 +299,23 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 	// The downloads need the context, but nothing from the page.
 	pageWork.Stop()
 	results := s.ScrapeBatchImages(ctx, page, config, imageUrls, interceptedImages)
-	return scrapedTitle, imageUrls, results, cleanup, nil
+	return scrapedTitle, imageUrls, cleanupWhenDone(results, cleanup), cleanup, nil
+}
+
+// cleanupWhenDone frees the browser context and the domain slot when the last
+// image is ready, while the caller may still have uploads to do. cleanup has to
+// be idempotent, since the caller calls it too: a second Release would free the
+// context of another job.
+func cleanupWhenDone(results <-chan ImageResult, cleanup func()) <-chan ImageResult {
+	out := make(chan ImageResult, cap(results))
+	go func() {
+		for r := range results {
+			out <- r
+		}
+		close(out)
+		cleanup()
+	}()
+	return out
 }
 
 func (s *Scraper) ScrapeBatchImages(ctx context.Context, page playwright.Page, config models.WebsiteConfig, imageUrls []string, interceptedImages *sync.Map) <-chan ImageResult {
@@ -632,11 +671,12 @@ func (s *Scraper) ScrapeCovers(ctx context.Context, req models.ScrapingCoversReq
 		imageUrls = append(imageUrls, c.URL)
 	}
 
-	return s.ScrapeBatchImages(ctx, page, config, imageUrls, interceptedImages), func() {
+	cleanup := sync.OnceFunc(func() {
 		page.Close()
 		s.pool.Release(bCtx)
 		releaseSem()
-	}
+	})
+	return cleanupWhenDone(s.ScrapeBatchImages(ctx, page, config, imageUrls, interceptedImages), cleanup), cleanup
 }
 
 func (s *Scraper) ScrapeImages(ctx context.Context, req models.ScrapingImagesRequest, config models.WebsiteConfig) (<-chan ImageResult, func()) {
@@ -686,11 +726,12 @@ func (s *Scraper) ScrapeImages(ctx context.Context, req models.ScrapingImagesReq
 		return res, func() {}
 	}
 
-	return s.ScrapeBatchImages(ctx, page, config, req.ImageURLs, interceptedImages), func() {
+	cleanup := sync.OnceFunc(func() {
 		page.Close()
 		s.pool.Release(bCtx)
 		releaseSem()
-	}
+	})
+	return cleanupWhenDone(s.ScrapeBatchImages(ctx, page, config, req.ImageURLs, interceptedImages), cleanup), cleanup
 }
 
 func (s *Scraper) ExecuteTestScript(ctx context.Context, req models.ScrapingTestRequest) (interface{}, error) {

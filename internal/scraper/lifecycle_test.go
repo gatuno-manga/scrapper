@@ -3,7 +3,11 @@ package scraper
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/gatuno/scraper/internal/models"
 	"github.com/gatuno/scraper/internal/ratelimit"
@@ -39,6 +43,86 @@ func TestScraper_EveryPathUsesTheLimitOfTheSite(t *testing.T) {
 			}
 			if len(semaphore.limits) != 1 || semaphore.limits[0] != want {
 				t.Errorf("limits = %v, want [%d]", semaphore.limits, want)
+			}
+		})
+	}
+}
+
+// Uploads take as long as the downloads. The next job must not wait for them to
+// use the browser.
+func TestScraper_FreesTheBrowserBeforeTheResultsAreRead(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, `<img src="/1.png"><img src="/2.png">`)
+			return
+		}
+		fmt.Fprint(w, "image")
+	}))
+	defer ts.Close()
+	config := models.WebsiteConfig{Selector: "img", ConcurrencyLimit: 1}
+	covers := []models.CoverInfo{{URL: ts.URL + "/1.png"}, {URL: ts.URL + "/2.png"}}
+
+	paths := map[string]func(ctx context.Context, s *Scraper) (<-chan ImageResult, func()){
+		"chapter": func(ctx context.Context, s *Scraper) (<-chan ImageResult, func()) {
+			release, ok, err := s.TryReserveDomain(ctx, ts.URL, 1)
+			if !ok || err != nil {
+				t.Fatalf("TryReserveDomain: ok = %t, error = %v", ok, err)
+			}
+			_, _, results, cleanup, err := s.ScrapeChapter(WithDomainSlot(ctx, release), models.ScrapingChapterRequest{TargetURL: ts.URL}, config, nil)
+			if err != nil {
+				t.Fatalf("ScrapeChapter: %v", err)
+			}
+			return results, cleanup
+		},
+		"covers": func(ctx context.Context, s *Scraper) (<-chan ImageResult, func()) {
+			return s.ScrapeCovers(ctx, models.ScrapingCoversRequest{TargetURL: ts.URL, Covers: covers}, config)
+		},
+		"images": func(ctx context.Context, s *Scraper) (<-chan ImageResult, func()) {
+			return s.ScrapeImages(ctx, models.ScrapingImagesRequest{ImageURLs: []string{ts.URL + "/1.png", ts.URL + "/2.png"}}, config)
+		},
+	}
+	for name, start := range paths {
+		t.Run(name, func(t *testing.T) {
+			pool, err := NewBrowserPool("", 1)
+			if err != nil {
+				t.Skipf("browser pool not available: %v", err)
+			}
+			defer pool.Close()
+			engine := newTestEngine(pool, "")
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			results, cleanup := start(ctx, engine)
+
+			next, err := pool.NewContextWithOpts(ctx, defaultContextOptions())
+			if err != nil {
+				t.Fatalf("the unread results keep the browser context: %v", err)
+			}
+			defer pool.Release(next)
+			releaseSlot, err := engine.semaphore.Acquire(ctx, DomainOf(ts.URL), 1)
+			if err != nil {
+				t.Fatalf("the unread results keep the domain slot: %v", err)
+			}
+			defer releaseSlot()
+
+			// The next job holds both now, and the handler still cleans up.
+			cleanup()
+			if used := len(pool.sem); used != 1 {
+				t.Errorf("contexts in use = %d, want the one of the next job", used)
+			}
+			if _, ok, _ := engine.TryReserveDomain(ctx, ts.URL, 1); ok {
+				t.Error("the cleanup freed the slot of the next job")
+			}
+			images := 0
+			for r := range results {
+				if r.Error != nil {
+					t.Errorf("image %d: %v", r.Index, r.Error)
+				}
+				images++
+			}
+			if images != 2 {
+				t.Errorf("images = %d, want 2", images)
 			}
 		})
 	}
