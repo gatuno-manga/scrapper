@@ -54,7 +54,7 @@ func NewBrowserPool(browserURL string, poolSize int) (*BrowserPool, error) {
 		sem:        make(chan struct{}, poolSize),
 	}
 
-	if err := pool.ensureBrowser(context.Background()); err != nil {
+	if _, err := pool.ensureBrowser(context.Background()); err != nil {
 		pw.Stop()
 		return nil, err
 	}
@@ -62,12 +62,14 @@ func NewBrowserPool(browserURL string, poolSize int) (*BrowserPool, error) {
 	return pool, nil
 }
 
-func (p *BrowserPool) ensureBrowser(ctx context.Context) error {
+// ensureBrowser returns the browser because another job may replace p.browser
+// as soon as the lock is released.
+func (p *BrowserPool) ensureBrowser(ctx context.Context) (playwright.Browser, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	if p.browser != nil && p.browser.IsConnected() {
-		return nil
+		return p.browser, nil
 	}
 
 	// A prior browser existing here means we lost the connection and are
@@ -94,7 +96,7 @@ func (p *BrowserPool) ensureBrowser(ctx context.Context) error {
 			},
 		})
 		if err != nil {
-			return fmt.Errorf("could not encode browserless launch args: %v", err)
+			return nil, fmt.Errorf("could not encode browserless launch args: %v", err)
 		}
 
 		finalURL := p.browserURL
@@ -109,12 +111,12 @@ func (p *BrowserPool) ensureBrowser(ctx context.Context) error {
 
 		p.browser, err = p.pw.Chromium.ConnectOverCDP(finalURL)
 		if err != nil {
-			return fmt.Errorf("could not connect to browserless: %v", err)
+			return nil, fmt.Errorf("could not connect to browserless: %v", err)
 		}
 	} else {
 		err = playwright.Install(playwrightRunOptions())
 		if err != nil {
-			return fmt.Errorf("could not install playwright: %v", err)
+			return nil, fmt.Errorf("could not install playwright: %v", err)
 		}
 		p.browser, err = p.pw.Chromium.Launch(playwright.BrowserTypeLaunchOptions{
 			Args: []string{
@@ -127,7 +129,7 @@ func (p *BrowserPool) ensureBrowser(ctx context.Context) error {
 			Headless: playwright.Bool(true),
 		})
 		if err != nil {
-			return fmt.Errorf("could not launch browser: %v", err)
+			return nil, fmt.Errorf("could not launch browser: %v", err)
 		}
 	}
 
@@ -139,7 +141,7 @@ func (p *BrowserPool) ensureBrowser(ctx context.Context) error {
 	} else {
 		obs.From(ctx).Info("browser connection established", "browser_url", p.browserURL)
 	}
-	return nil
+	return p.browser, nil
 }
 
 // IsConnected reports whether the pool currently holds a live browser
@@ -173,13 +175,14 @@ func (p *BrowserPool) NewContextWithOpts(ctx context.Context, opts playwright.Br
 	select {
 	case p.sem <- struct{}{}:
 		metrics.BrowserPoolInUse.Inc()
-		if err := p.ensureBrowser(ctx); err != nil {
+		browser, err := p.ensureBrowser(ctx)
+		if err != nil {
 			<-p.sem
 			metrics.BrowserPoolInUse.Dec()
 			return nil, err
 		}
 
-		bCtx, err := p.browser.NewContext(opts)
+		bCtx, err := browser.NewContext(opts)
 		if err != nil {
 			<-p.sem
 			metrics.BrowserPoolInUse.Dec()
