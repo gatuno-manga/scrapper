@@ -43,6 +43,10 @@ type Message struct {
 
 // --- Producer ---
 
+// kafka-go holds a partial batch for 1s by default. Handlers publish one
+// message at a time and wait for it, so that delay would be paid per image.
+const writerBatchTimeout = 10 * time.Millisecond
+
 type Producer struct {
 	writer *kafka.Writer
 	client *kafka.Client
@@ -55,6 +59,7 @@ func NewProducer(brokers []string, writeTimeout int, acks int, allowAutoTopicCre
 			// Hash routes by Message.Key when present and falls back to
 			// round-robin when Key is nil, so unkeyed callers are unaffected.
 			Balancer:               &kafka.Hash{},
+			BatchTimeout:           writerBatchTimeout,
 			WriteTimeout:           time.Duration(writeTimeout) * time.Second,
 			RequiredAcks:           kafka.RequiredAcks(acks),
 			AllowAutoTopicCreation: allowAutoTopicCreation,
