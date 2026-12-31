@@ -10,6 +10,7 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -21,21 +22,36 @@ import (
 
 const httpImageAttempts = 3
 
-type proxyURLKey struct{}
+// maxImageTransports only matters if a proxy URL keeps changing.
+const maxImageTransports = 32
 
-// newImageTransport returns the transport that all jobs share, so that a
-// chapter reuses the connections of the one before it. The proxy comes in the
-// context of each request, and the transport never mixes connections of
-// different proxies.
-func newImageTransport() *http.Transport {
+// imageTransports keeps one transport per proxy for all jobs, so that a chapter
+// reuses the connections of the one before it. They cannot share a transport:
+// it pools HTTP/2 connections by host alone, and would send the requests of a
+// site with a proxy through the connection of one without it.
+type imageTransports struct {
+	mu      sync.Mutex
+	byProxy map[string]*http.Transport
+}
+
+func (t *imageTransports) get(proxyURL string) *http.Transport {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if transport, ok := t.byProxy[proxyURL]; ok {
+		return transport
+	}
+	if t.byProxy == nil || len(t.byProxy) >= maxImageTransports {
+		for _, transport := range t.byProxy {
+			transport.CloseIdleConnections()
+		}
+		t.byProxy = make(map[string]*http.Transport)
+	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConnsPerHost = 20
-	transport.Proxy = func(r *http.Request) (*url.URL, error) {
-		if raw, _ := r.Context().Value(proxyURLKey{}).(string); raw != "" {
-			return parseProxyURL(raw)
-		}
-		return http.ProxyFromEnvironment(r)
+	if proxyURL != "" {
+		transport.Proxy = func(*http.Request) (*url.URL, error) { return parseProxyURL(proxyURL) }
 	}
+	t.byProxy[proxyURL] = transport
 	return transport
 }
 
@@ -83,7 +99,7 @@ func (s *Scraper) newImageDownloader(page playwright.Page, config models.Website
 
 		page:   page,
 		config: config,
-		client: &http.Client{Timeout: 30 * time.Second, Transport: s.imageTransport},
+		client: &http.Client{Timeout: 30 * time.Second, Transport: s.imageTransports.get(config.ProxyURL)},
 	}
 	// A clearance is tied to the browser that got it.
 	if page != nil && config.UseDirectImageDownload && !config.UseFlareSolverr && !config.CloudflareBypass {
@@ -211,7 +227,6 @@ func (d *imageDownloader) fromSiteWithRetries(ctx context.Context, imageURL stri
 }
 
 func (d *imageDownloader) newRequest(ctx context.Context, imageURL string) (*http.Request, error) {
-	ctx = context.WithValue(ctx, proxyURLKey{}, d.config.ProxyURL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, imageURL, nil)
 	if err != nil {
 		return nil, err

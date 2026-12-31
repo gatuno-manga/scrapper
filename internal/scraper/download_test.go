@@ -3,8 +3,10 @@ package scraper
 import (
 	"cmp"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -340,5 +342,45 @@ func TestScrapeBatchImages_CanceledJobStops(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 150*time.Millisecond {
 		t.Errorf("took %v to stop", elapsed)
+	}
+}
+
+// HTTP/2 connections are pooled by host, so with a single transport the site
+// with a proxy would go out through the connection of the other one, showing the
+// server's own IP.
+func TestScrapeBatchImages_ProxyIsUsedOverHTTP2(t *testing.T) {
+	cdn := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, r.Proto)
+	}))
+	cdn.EnableHTTP2 = true
+	cdn.StartTLS()
+	defer cdn.Close()
+	var tunnels atomic.Int64
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tunnels.Add(1)
+		client, _, _ := w.(http.Hijacker).Hijack()
+		defer client.Close()
+		site, err := net.Dial("tcp", cdn.Listener.Addr().String())
+		if err != nil {
+			return
+		}
+		defer site.Close()
+		fmt.Fprint(client, "HTTP/1.1 200 OK\r\n\r\n")
+		go io.Copy(client, site)
+		io.Copy(site, client)
+	}))
+	defer proxy.Close()
+
+	engine := newDownloadEngine()
+	for _, proxyURL := range []string{"", proxy.URL} {
+		engine.imageTransports.get(proxyURL).TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+		config := directConfig()
+		config.ProxyURL = proxyURL
+		if got := downloadAll(t, engine, &fakeBrowser{}, config, []string{cdn.URL + "/1.jpg"}); got[0] != "HTTP/2.0" {
+			t.Fatalf("downloaded over %q, which does not test the shared connections", got[0])
+		}
+	}
+	if n := tunnels.Load(); n != 1 {
+		t.Errorf("tunnels = %d, want 1: the site with a proxy did not use it", n)
 	}
 }

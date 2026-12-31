@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -25,7 +24,7 @@ type Scraper struct {
 	flareSolverr *flaresolverr.Client
 	clearances   clearanceCache
 
-	imageTransport *http.Transport
+	imageTransports imageTransports
 
 	pageWorkLimit      time.Duration
 	chapterScriptLimit time.Duration
@@ -39,7 +38,6 @@ func NewScraper(pool *BrowserPool, cacheMaxSize int64, limiter ratelimit.RateLim
 		semaphore:    semaphore,
 		flareSolverr: flareSolverr,
 
-		imageTransport: newImageTransport(),
 
 		pageWorkLimit:      5 * time.Minute,
 		chapterScriptLimit: time.Minute,
