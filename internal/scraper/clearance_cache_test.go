@@ -369,7 +369,8 @@ func TestClearance_UselessOneCostsOneSolvePerJob(t *testing.T) {
 }
 
 // Some sites challenge one request of the page whatever the clearance is, and
-// their chapters are complete without it.
+// their chapters are complete without it. Other jobs keep the cache filled, so
+// the second run of the job gets its clearance from there too.
 func TestClearance_PartThatIsAlwaysChallengedDoesNotFailTheJob(t *testing.T) {
 	pool := newBrowserPoolOrSkip(t)
 	for _, path := range []scrapePath{
@@ -385,7 +386,7 @@ func TestClearance_PartThatIsAlwaysChallengedDoesNotFailTheJob(t *testing.T) {
 			return nil
 		}},
 		{"book", func(ctx context.Context, s *Scraper, siteURL string, config models.WebsiteConfig) error {
-			_, err := s.ScrapeUpdateBook(ctx, models.ScrapingUpdateBookRequest{TargetURL: siteURL, Script: "({title: 'x', chapters: []})"}, config)
+			_, err := s.ScrapeUpdateBook(ctx, models.ScrapingUpdateBookRequest{TargetURL: siteURL, Script: "async () => { await fetch('/part'); return {title: 'x', chapters: []}; }"}, config)
 			return err
 		}},
 	} {
@@ -403,19 +404,30 @@ func TestClearance_PartThatIsAlwaysChallengedDoesNotFailTheJob(t *testing.T) {
 					fmt.Fprint(w, "image")
 				default:
 					w.Header().Set("Content-Type", "text/html")
-					fmt.Fprint(w, `<img src="/1.jpg"><img src="/2.jpg"><script>fetch('/part')</script>`)
+					fmt.Fprint(w, `<img src="/1.jpg"><img src="/2.jpg"><div style="height:3000px"></div>
+						<script>addEventListener('scroll', () => fetch('/part'), {once: true})</script>`)
 				}
 			}))
 			defer ts.Close()
 			engine := newTestEngine(pool, ts.URL)
 			holdClearance(t, engine, ts.URL)
+			otherJobs, stop := context.WithCancel(context.Background())
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				for otherJobs.Err() == nil {
+					engine.solve(otherJobs, ts.URL, nil)
+					time.Sleep(time.Millisecond)
+				}
+			})
+			defer wg.Wait()
+			defer stop()
 
 			ctx, _ := jobContext(t)
 			if err := path.run(ctx, engine, ts.URL, models.WebsiteConfig{UseFlareSolverr: true}); err != nil {
 				t.Errorf("the job failed: %v", err)
 			}
-			if n := solves.Load(); n > 2 {
-				t.Errorf("solves = %d, want at most one after the cached clearance", n)
+			if solves.Load() < 2 {
+				t.Error("the cached clearance was not refused, so there was no second run")
 			}
 		})
 	}
