@@ -66,10 +66,8 @@ func (r fakeRequest) Get(imageURL string, _ ...playwright.APIRequestContextGetOp
 	return fakeResponse{browser: r.browser}, nil
 }
 
-func (r fakeResponse) Status() int                { return cmp.Or(r.browser.status, http.StatusOK) }
-func (r fakeResponse) Body() ([]byte, error)      { return []byte("from browser"), nil }
-func (r fakeResponse) URL() string                { return testPageURL }
-func (r fakeResponse) Headers() map[string]string { return nil }
+func (r fakeResponse) Status() int           { return cmp.Or(r.browser.status, http.StatusOK) }
+func (r fakeResponse) Body() ([]byte, error) { return []byte("from browser"), nil }
 func (r fakeResponse) Dispose() error {
 	r.browser.mu.Lock()
 	defer r.browser.mu.Unlock()

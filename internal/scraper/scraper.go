@@ -3,7 +3,6 @@ package scraper
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -23,7 +22,6 @@ type Scraper struct {
 	limiter      ratelimit.RateLimiter
 	semaphore    ratelimit.Semaphore
 	flareSolverr *flaresolverr.Client
-	clearances   clearanceCache
 
 	imageTransports imageTransports
 
@@ -106,30 +104,17 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 		return "", nil, nil, func() {}, err
 	}
 
-	title, imageUrls, results, cleanup, err := s.scrapeChapterPage(ctx, req, config, timings, releaseSem)
-	if errors.Is(err, errClearanceRefused) {
-		title, imageUrls, results, cleanup, err = s.scrapeChapterPage(withClearanceRetry(ctx), req, config, timings, releaseSem)
-	}
+	bCtx, config, err := s.newContext(ctx, req.TargetURL, config, timings)
 	if err != nil {
 		releaseSem()
 		return "", nil, nil, func() {}, err
-	}
-	return title, imageUrls, results, cleanup, nil
-}
-
-// scrapeChapterPage does the part of ScrapeChapter that needs a browser. It
-// leaves the domain slot to the caller when it fails, and otherwise releases it
-// with the returned cleanup.
-func (s *Scraper) scrapeChapterPage(ctx context.Context, req models.ScrapingChapterRequest, config models.WebsiteConfig, timings *PhaseTimings, releaseSem func()) (string, []string, <-chan ImageResult, func(), error) {
-	bCtx, config, err := s.newContext(ctx, req.TargetURL, config, timings)
-	if err != nil {
-		return "", nil, nil, nil, err
 	}
 
 	page, err := bCtx.NewPage()
 	if err != nil {
 		s.pool.Release(bCtx)
-		return "", nil, nil, nil, err
+		releaseSem()
+		return "", nil, nil, func() {}, err
 	}
 
 	pageWork := s.limitPageWork(ctx, bCtx, req.TargetURL)
@@ -137,14 +122,11 @@ func (s *Scraper) scrapeChapterPage(ctx context.Context, req models.ScrapingChap
 	// give its slots back.
 	stopWatching := context.AfterFunc(ctx, func() { bCtx.Close() })
 
-	closePage := sync.OnceFunc(func() {
+	cleanup := sync.OnceFunc(func() {
 		stopWatching()
 		pageWork.Stop()
 		page.Close()
 		s.pool.Release(bCtx)
-	})
-	cleanup := sync.OnceFunc(func() {
-		closePage()
 		releaseSem()
 	})
 
@@ -155,12 +137,8 @@ func (s *Scraper) scrapeChapterPage(ctx context.Context, req models.ScrapingChap
 			timings.ExtractMs = time.Since(extractStart).Milliseconds()
 		}
 		if err != nil {
-			closePage()
-			return "", nil, nil, nil, err
-		}
-		if s.clearanceRefused(bCtx) {
-			closePage()
-			return "", nil, nil, nil, errClearanceRefused
+			cleanup()
+			return "", nil, nil, func() {}, err
 		}
 		pageWork.Stop()
 		return "", imageUrls, cleanupWhenDone(s.ScrapeBatchImages(ctx, page, config, imageUrls, nil), cleanup), cleanup, nil
@@ -176,14 +154,14 @@ func (s *Scraper) scrapeChapterPage(ctx context.Context, req models.ScrapingChap
 		timings.PrepareMs = time.Since(prepareStart).Milliseconds() - timings.NavMs
 	}
 	if err != nil {
-		closePage()
-		return "", nil, nil, nil, err
+		cleanup()
+		return "", nil, nil, func() {}, err
 	}
 
 	if config.UseScreenshotMode {
 		if err := applyViewport(page); err != nil {
-			closePage()
-			return "", nil, nil, nil, err
+			cleanup()
+			return "", nil, nil, func() {}, err
 		}
 		// Drawing on a canvas changes nothing in the DOM, and a page captured
 		// too early is blank.
@@ -208,8 +186,8 @@ func (s *Scraper) scrapeChapterPage(ctx context.Context, req models.ScrapingChap
 	}
 
 	if imagesSelector == "" {
-		closePage()
-		return "", nil, nil, nil, fmt.Errorf("images selector is empty (not found in website config or chapter request)")
+		cleanup()
+		return "", nil, nil, func() {}, fmt.Errorf("images selector is empty (not found in website config or chapter request)")
 	}
 
 	scrollStart := time.Now()
@@ -229,14 +207,10 @@ func (s *Scraper) scrapeChapterPage(ctx context.Context, req models.ScrapingChap
 	imageLocators := page.Locator(imagesSelector)
 	count, err := imageLocators.Count()
 	if err != nil {
-		closePage()
-		return "", nil, nil, nil, err
+		cleanup()
+		return "", nil, nil, func() {}, err
 	}
 	obs.From(ctx).Info("found images via selectors", "count", count)
-	if s.clearanceRefused(bCtx) {
-		closePage()
-		return "", nil, nil, nil, errClearanceRefused
-	}
 
 	if config.UseScreenshotMode {
 		// The chapter handler indexes the URLs by ImageResult.Index, so there
@@ -275,8 +249,8 @@ func (s *Scraper) scrapeChapterPage(ctx context.Context, req models.ScrapingChap
 			return '';
 		})`)
 	if err != nil {
-		closePage()
-		return "", nil, nil, nil, err
+		cleanup()
+		return "", nil, nil, func() {}, err
 	}
 	srcList, _ := srcs.([]interface{})
 	imageUrls := make([]string, 0, len(srcList))
@@ -395,14 +369,6 @@ type bookScrapeInput struct {
 // It acquires a browser context, navigates to the page, evaluates the extraction
 // script and returns a parsed ScrapingBookCompleted result.
 func (s *Scraper) scrapeBookPage(ctx context.Context, in bookScrapeInput) (models.ScrapingBookCompleted, error) {
-	book, err := s.scrapeBookPageOnce(ctx, in)
-	if errors.Is(err, errClearanceRefused) {
-		return s.scrapeBookPageOnce(withClearanceRetry(ctx), in)
-	}
-	return book, err
-}
-
-func (s *Scraper) scrapeBookPageOnce(ctx context.Context, in bookScrapeInput) (models.ScrapingBookCompleted, error) {
 	domain := extractDomain(in.TargetURL)
 	releaseSem, err := s.semaphore.Acquire(ctx, domain, in.WebsiteConfig.ConcurrencyLimit)
 	if err != nil {
@@ -443,10 +409,6 @@ func (s *Scraper) scrapeBookPageOnce(ctx context.Context, in bookScrapeInput) (m
 	}
 
 	res, err := page.Evaluate(in.Script)
-	// Before err: a script that gets the challenge instead of its JSON throws.
-	if s.clearanceRefused(bCtx) {
-		return models.ScrapingBookCompleted{}, errClearanceRefused
-	}
 	if err != nil {
 		obs.From(ctx).Error("script evaluation failed", "target_url", in.TargetURL, "error", err)
 		return models.ScrapingBookCompleted{}, err
@@ -811,16 +773,12 @@ func (s *Scraper) loadPage(ctx context.Context, page playwright.Page, bCtx playw
 
 	obs.From(ctx).Info("navigating", "target_url", targetURL)
 	navStart := time.Now()
-	gotoOptions := playwright.PageGotoOptions{
+	_, err := page.Goto(targetURL, playwright.PageGotoOptions{
 		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
 		Timeout:   playwright.Float(timeout),
-	}
-	_, err := page.Goto(targetURL, gotoOptions)
+	})
 	if timings != nil {
 		timings.NavMs = time.Since(navStart).Milliseconds()
-	}
-	if s.renewClearance(ctx, page) {
-		_, err = page.Goto(targetURL, gotoOptions)
 	}
 	if err != nil {
 		obs.From(ctx).Error("navigation failed", "target_url", targetURL, "error", err)

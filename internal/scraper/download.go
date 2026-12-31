@@ -82,8 +82,6 @@ func (s badStatus) Error() string { return fmt.Sprintf("bad status: %d", int(s))
 
 // imageDownloader downloads the images of one batch.
 type imageDownloader struct {
-	scraper *Scraper
-
 	page   playwright.Page
 	config models.WebsiteConfig
 	client *http.Client
@@ -95,8 +93,6 @@ type imageDownloader struct {
 
 func (s *Scraper) newImageDownloader(page playwright.Page, config models.WebsiteConfig) *imageDownloader {
 	d := &imageDownloader{
-		scraper: s,
-
 		page:   page,
 		config: config,
 		client: &http.Client{Timeout: 30 * time.Second, Transport: s.imageTransports.get(config.ProxyURL)},
@@ -177,7 +173,6 @@ func (d *imageDownloader) fromBrowser(ctx context.Context, imageURL string) ([]b
 	defer resp.Dispose()
 
 	if resp.Status() != http.StatusOK {
-		d.scraper.checkClearance(ctx, d.page.Context(), resp.URL(), resp.Status(), resp.Headers())
 		return nil, badStatus(resp.Status())
 	}
 	return resp.Body()

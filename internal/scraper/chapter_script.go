@@ -26,15 +26,8 @@ func (s *Scraper) runChapterScript(ctx context.Context, page playwright.Page, bC
 	}
 
 	obs.From(ctx).Info("executing chapter script", "target_url", targetURL)
-	scriptArgs := map[string]any{"targetUrl": targetURL}
-	result, err := page.Evaluate(config.ChapterExtractScript, scriptArgs)
-	finished := limit.Stop()
-	if finished && s.renewClearance(ctx, page) {
-		limit.Reset(s.chapterScriptLimit)
-		result, err = page.Evaluate(config.ChapterExtractScript, scriptArgs)
-		finished = limit.Stop()
-	}
-	if !finished {
+	result, err := page.Evaluate(config.ChapterExtractScript, map[string]any{"targetUrl": targetURL})
+	if !limit.Stop() {
 		return nil, fmt.Errorf("chapter script did not finish in %s", s.chapterScriptLimit)
 	}
 	if err != nil {
