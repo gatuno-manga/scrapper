@@ -3,6 +3,7 @@ package scraper
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -15,6 +16,9 @@ import (
 	"github.com/mxschmitt/playwright-go"
 )
 
+// ErrShuttingDown means that the job did not start, and can run again later.
+var ErrShuttingDown = errors.New("service is shutting down")
+
 type BrowserPool struct {
 	pw          *playwright.Playwright
 	browser     playwright.Browser
@@ -23,6 +27,9 @@ type BrowserPool struct {
 
 	mu  sync.Mutex
 	sem chan struct{}
+
+	stopWaiting chan struct{}
+	stopOnce    sync.Once
 }
 
 func playwrightRunOptions() *playwright.RunOptions {
@@ -52,6 +59,8 @@ func NewBrowserPool(browserURL string, poolSize int) (*BrowserPool, error) {
 		pw:         pw,
 		browserURL: browserURL,
 		sem:        make(chan struct{}, poolSize),
+
+		stopWaiting: make(chan struct{}),
 	}
 
 	if _, err := pool.ensureBrowser(context.Background()); err != nil {
@@ -173,6 +182,12 @@ func (p *BrowserPool) NewContextWithOpts(ctx context.Context, opts playwright.Br
 	}
 
 	select {
+	case <-p.stopWaiting:
+		return nil, ErrShuttingDown
+	default:
+	}
+
+	select {
 	case p.sem <- struct{}{}:
 		metrics.BrowserPoolInUse.Inc()
 		browser, err := p.ensureBrowser(ctx)
@@ -189,9 +204,17 @@ func (p *BrowserPool) NewContextWithOpts(ctx context.Context, opts playwright.Br
 			return nil, err
 		}
 		return bCtx, nil
+	case <-p.stopWaiting:
+		return nil, ErrShuttingDown
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// StopWaiting makes every job that has no browser context yet give up with
+// ErrShuttingDown. The ones that have one are not affected.
+func (p *BrowserPool) StopWaiting() {
+	p.stopOnce.Do(func() { close(p.stopWaiting) })
 }
 
 func (p *BrowserPool) Release(bCtx playwright.BrowserContext) {

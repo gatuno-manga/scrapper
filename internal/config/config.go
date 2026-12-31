@@ -22,6 +22,7 @@ type Config struct {
 	FlareSolverrURL string
 	BrowserPoolSize int
 	CacheMaxSizeMB  int64
+	ChapterWorkers  int
 	RedisHost       string
 	RedisPort       string
 	RedisPassword   string
@@ -81,6 +82,11 @@ func LoadConfig() (Config, error) {
 		return Config{}, err
 	}
 
+	chapterWorkers, err := getEnvInt("CHAPTER_WORKERS", 4)
+	if err != nil {
+		return Config{}, err
+	}
+
 	cacheSize, err := getEnvInt64("CACHE_MAX_SIZE_MB", 100)
 	if err != nil {
 		return Config{}, err
@@ -122,6 +128,7 @@ func LoadConfig() (Config, error) {
 		FlareSolverrURL: getEnv("FLARESOLVERR_URL", "http://localhost:8191"),
 		BrowserPoolSize: poolSize,
 		CacheMaxSizeMB:  cacheSize,
+		ChapterWorkers:  chapterWorkers,
 		RedisHost:       getEnv("REDIS_HOST", "localhost"),
 		RedisPort:       getEnv("REDIS_PORT", "6379"),
 		RedisPassword:   getEnv("REDIS_PASSWORD", ""),
@@ -177,6 +184,9 @@ func LoadConfig() (Config, error) {
 func (c Config) validate() error {
 	if c.BrowserPoolSize < 1 {
 		return fmt.Errorf("BROWSER_POOL_SIZE must be >= 1, got %d", c.BrowserPoolSize)
+	}
+	if c.ChapterWorkers < 1 {
+		return fmt.Errorf("CHAPTER_WORKERS must be >= 1, got %d", c.ChapterWorkers)
 	}
 	if c.CacheMaxSizeMB < 1 {
 		return fmt.Errorf("CACHE_MAX_SIZE_MB must be >= 1, got %d", c.CacheMaxSizeMB)

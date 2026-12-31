@@ -48,6 +48,33 @@ func TestScraper_EveryPathUsesTheLimitOfTheSite(t *testing.T) {
 	}
 }
 
+func TestBrowserPool_StopWaitingLeavesTheUnstartedJobs(t *testing.T) {
+	pool := &BrowserPool{sem: make(chan struct{}, 1), stopWaiting: make(chan struct{})}
+	pool.sem <- struct{}{} // held by a running job
+	waiting := make(chan error, 1)
+	go func() {
+		_, err := pool.NewContextWithOpts(context.Background(), defaultContextOptions())
+		waiting <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	pool.StopWaiting()
+	pool.StopWaiting()
+
+	select {
+	case err := <-waiting:
+		if !errors.Is(err, ErrShuttingDown) {
+			t.Errorf("waiting job: %v, want %v", err, ErrShuttingDown)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the job still waits for a browser context")
+	}
+	<-pool.sem
+	if _, err := pool.NewContextWithOpts(context.Background(), defaultContextOptions()); !errors.Is(err, ErrShuttingDown) {
+		t.Errorf("job that arrives with a context free: %v, want %v", err, ErrShuttingDown)
+	}
+}
+
 // Uploads take as long as the downloads. The next job must not wait for them to
 // use the browser.
 func TestScraper_FreesTheBrowserBeforeTheResultsAreRead(t *testing.T) {

@@ -129,3 +129,12 @@ func TestNewMessage_ExposesHeaders(t *testing.T) {
 		t.Fatalf("headers = %v", msg.Headers)
 	}
 }
+
+// Offsets are committed by position, so a lost one would skip messages.
+func TestNewMessage_ExposesThePosition(t *testing.T) {
+	msg := newMessage(segmentiokafka.Message{Partition: 2, Offset: 7})
+
+	if msg.Partition != 2 || msg.Offset != 7 {
+		t.Fatalf("position = %d/%d, want 2/7", msg.Partition, msg.Offset)
+	}
+}
