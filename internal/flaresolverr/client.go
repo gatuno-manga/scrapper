@@ -34,11 +34,16 @@ func NewClient(baseURL string) *Client {
 	}
 }
 
+// ClearanceCookie is the cookie Cloudflare gives to who passes its challenge.
+const ClearanceCookie = "cf_clearance"
+
 // Solution is what a browser needs to reuse the clearance: Cloudflare
 // challenges again when the cookies come with a different User-Agent.
 type Solution struct {
-	UserAgent string          `json:"userAgent"`
-	Cookies   []models.Cookie `json:"cookies"`
+	UserAgent string
+	Cookies   []models.Cookie
+	// ClearanceExpiry is the zero time when no clearance came or it has no expiry.
+	ClearanceExpiry time.Time
 }
 
 type proxy struct {
@@ -54,9 +59,15 @@ type request struct {
 }
 
 type response struct {
-	Status   string   `json:"status"`
-	Message  string   `json:"message"`
-	Solution Solution `json:"solution"`
+	Status   string `json:"status"`
+	Message  string `json:"message"`
+	Solution struct {
+		UserAgent string `json:"userAgent"`
+		Cookies   []struct {
+			models.Cookie
+			Expiry float64 `json:"expiry"`
+		} `json:"cookies"`
+	} `json:"solution"`
 }
 
 // Solve opens targetURL in FlareSolverr, through siteProxy when it is not
@@ -107,5 +118,13 @@ func (c *Client) Solve(ctx context.Context, targetURL string, siteProxy *url.URL
 	if res.Solution.UserAgent == "" {
 		return Solution{}, fmt.Errorf("flaresolverr returned no User-Agent")
 	}
-	return res.Solution, nil
+
+	solution := Solution{UserAgent: res.Solution.UserAgent}
+	for _, c := range res.Solution.Cookies {
+		solution.Cookies = append(solution.Cookies, c.Cookie)
+		if c.Name == ClearanceCookie && c.Expiry > 0 {
+			solution.ClearanceExpiry = time.Unix(int64(c.Expiry), 0)
+		}
+	}
+	return solution, nil
 }

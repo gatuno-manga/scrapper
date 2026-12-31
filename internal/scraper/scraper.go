@@ -25,6 +25,7 @@ type Scraper struct {
 	limiter      ratelimit.RateLimiter
 	semaphore    ratelimit.Semaphore
 	flareSolverr *flaresolverr.Client
+	clearances   clearanceCache
 
 	pageWorkLimit      time.Duration
 	chapterScriptLimit time.Duration
@@ -373,6 +374,7 @@ func (s *Scraper) ScrapeBatchImages(ctx context.Context, page playwright.Page, c
 								results <- ImageResult{Index: j.index, Data: data}
 								continue // Success via browser APIRequest
 							}
+							s.checkClearance(ctx, page.Context(), resp.URL(), resp.Status(), resp.Headers())
 							obs.From(ctx).Warn("browser api request non-200", "status", resp.Status(), "url", j.url, "error", err)
 						} else {
 							obs.From(ctx).Warn("browser api request failed, falling back to http client", "url", j.url, "error", err)
@@ -880,12 +882,16 @@ func (s *Scraper) loadPage(ctx context.Context, page playwright.Page, bCtx playw
 
 	obs.From(ctx).Info("navigating", "target_url", targetURL)
 	navStart := time.Now()
-	_, err := page.Goto(targetURL, playwright.PageGotoOptions{
+	gotoOptions := playwright.PageGotoOptions{
 		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
 		Timeout:   playwright.Float(timeout),
-	})
+	}
+	_, err := page.Goto(targetURL, gotoOptions)
 	if timings != nil {
 		timings.NavMs = time.Since(navStart).Milliseconds()
+	}
+	if s.renewClearance(ctx, page) {
+		_, err = page.Goto(targetURL, gotoOptions)
 	}
 	if err != nil {
 		obs.From(ctx).Error("navigation failed", "target_url", targetURL, "error", err)

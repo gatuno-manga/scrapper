@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gatuno/scraper/internal/models"
 )
@@ -70,6 +71,7 @@ func TestSolve_SendsRequestAndConvertsSolution(t *testing.T) {
 					Name: "cf_clearance", Value: "token", Domain: ".example.com", Path: "/",
 					HttpOnly: true, Secure: true, SameSite: "None",
 				}},
+				ClearanceExpiry: time.Unix(1798000000, 0),
 			}
 			if !reflect.DeepEqual(got, want) {
 				t.Errorf("solution = %+v, want %+v", got, want)
