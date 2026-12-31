@@ -90,34 +90,6 @@ type ImageResult struct {
 	Error error
 }
 
-const aggressiveScrollJS = `
-async (options) => {
-	const { scrollPauseMs, stabilityChecks, imageSelector } = options;
-	
-	let lastCount = 0;
-	let sameCount = 0;
-	let maxAttempts = 30; 
-	
-	const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
-
-	for(let i=0; i < maxAttempts; i++) {
-		window.scrollTo(0, document.body.scrollHeight);
-		await sleep(scrollPauseMs);
-		
-		let currentCount = document.querySelectorAll(imageSelector).length;
-		if (currentCount > 0 && currentCount === lastCount) {
-			sameCount++;
-		} else if (currentCount > lastCount) {
-			sameCount = 0;
-			lastCount = currentCount;
-		}
-		
-		// If stabilized for the requested amount of checks, stop
-		if (currentCount > 0 && sameCount >= stabilityChecks) break;
-	}
-}
-`
-
 func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterRequest, config models.WebsiteConfig, timings *PhaseTimings) (string, []string, <-chan ImageResult, func(), error) {
 	domain := extractDomain(req.TargetURL)
 	semWaitStart := time.Now()
@@ -176,7 +148,7 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 
 	interceptedImages := &sync.Map{}
 	prepareStart := time.Now()
-	err = s.preparePage(ctx, page, bCtx, config, req.TargetURL, interceptedImages, timings)
+	activity, err := s.loadPage(ctx, page, bCtx, config, req.TargetURL, interceptedImages, timings, true)
 	if timings != nil {
 		// PrepareMs excludes NavMs (recorded inside preparePage) so the two
 		// phases sum to the actual wall time spent in preparePage, matching
@@ -193,6 +165,9 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 			cleanup()
 			return "", nil, nil, func() {}, err
 		}
+		// Drawing on a canvas changes nothing in the DOM, and a page captured
+		// too early is blank.
+		activity.untraceable.Store(true)
 	}
 
 	titleSelector := config.ChapterTitleSelector
@@ -218,11 +193,7 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 	}
 
 	scrollStart := time.Now()
-	_, err = page.Evaluate(aggressiveScrollJS, map[string]interface{}{
-		"scrollPauseMs":   1500,
-		"stabilityChecks": 3,
-		"imageSelector":   imagesSelector,
-	})
+	err = activity.scrollToEnd(ctx, page.Locator(imagesSelector))
 	if timings != nil {
 		timings.ScrollMs = time.Since(scrollStart).Milliseconds()
 	}
@@ -525,18 +496,20 @@ func (s *Scraper) scrapeBookPage(ctx context.Context, in bookScrapeInput) (model
 	defer page.Close()
 	defer s.limitPageWork(ctx, bCtx, in.TargetURL).Stop()
 
-	if err := s.preparePage(ctx, page, bCtx, config, in.TargetURL, nil, nil); err != nil {
+	activity, err := s.loadPage(ctx, page, bCtx, config, in.TargetURL, nil, nil, true)
+	if err != nil {
 		return models.ScrapingBookCompleted{}, err
 	}
 
 	// Execute PosScript and allow DOM to settle
 	if in.WebsiteConfig.PosScript != "" {
 		page.Evaluate(in.WebsiteConfig.PosScript)
-		time.Sleep(2 * time.Second)
+		activity.restart()
+		activity.settle(ctx, 2*time.Second, extractQuiet)
 	}
 
 	// Final wait before extraction
-	time.Sleep(2 * time.Second)
+	activity.settle(ctx, 2*time.Second, extractQuiet)
 
 	if in.Script == "" {
 		return models.ScrapingBookCompleted{}, fmt.Errorf("extract script is empty")
@@ -817,6 +790,20 @@ func applySiteIdentity(ctx context.Context, page playwright.Page, bCtx playwrigh
 }
 
 func (s *Scraper) preparePage(ctx context.Context, page playwright.Page, bCtx playwright.BrowserContext, config models.WebsiteConfig, targetURL string, interceptedImages *sync.Map, timings *PhaseTimings) error {
+	// Without interception, the images of a covers or images job come from the
+	// URLs in its request, whatever the page loads.
+	scroll := interceptedImages == nil || config.UseNetworkInterception
+	activity, err := s.loadPage(ctx, page, bCtx, config, targetURL, interceptedImages, timings, scroll)
+	if err != nil {
+		return err
+	}
+	activity.settle(ctx, 0, extractQuiet)
+	return nil
+}
+
+func (s *Scraper) loadPage(ctx context.Context, page playwright.Page, bCtx playwright.BrowserContext, config models.WebsiteConfig, targetURL string, interceptedImages *sync.Map, timings *PhaseTimings, scroll bool) (*pageActivity, error) {
+	activity := trackActivity(ctx, page)
+
 	// Add console listener with noise filtering
 	page.On("console", func(msg playwright.ConsoleMessage) {
 		text := msg.Text()
@@ -833,7 +820,10 @@ func (s *Scraper) preparePage(ctx context.Context, page playwright.Page, bCtx pl
 	// Network Interception
 	if config.UseNetworkInterception && interceptedImages != nil {
 		page.On("response", func(resp playwright.Response) {
+			// Until its body is stored, the image would be downloaded again.
+			activity.inFlight.Add(1)
 			go func(r playwright.Response) {
+				defer activity.inFlight.Add(-1)
 				if r.Request().ResourceType() == "image" && r.Status() == 200 {
 					body, err := r.Body()
 					if err == nil {
@@ -899,7 +889,7 @@ func (s *Scraper) preparePage(ctx context.Context, page playwright.Page, bCtx pl
 	}
 	if err != nil {
 		obs.From(ctx).Error("navigation failed", "target_url", targetURL, "error", err)
-		return err
+		return nil, err
 	}
 	obs.From(ctx).Info("navigation completed", "target_url", targetURL)
 
@@ -938,11 +928,17 @@ func (s *Scraper) preparePage(ctx context.Context, page playwright.Page, bCtx pl
 			obs.From(ctx).Warn("prescript execution failed", "target_url", targetURL, "error", err)
 		}
 		// Wait for DOM to react (critical for SPAs)
-		time.Sleep(5 * time.Second)
+		activity.restart()
+		activity.settle(ctx, 5*time.Second, settleQuiet)
 	} else {
 		// Default wait for SPAs
-		obs.From(ctx).Info("waiting 3s for spa/js initialization", "target_url", targetURL)
-		time.Sleep(3 * time.Second)
+		obs.From(ctx).Info("waiting for spa/js initialization", "target_url", targetURL)
+		activity.settle(ctx, 3*time.Second, settleQuiet)
+	}
+
+	if !scroll {
+		activity.settle(ctx, 2*time.Second, settleQuiet)
+		return activity, nil
 	}
 
 	// Basic scroll to trigger lazy-loading
@@ -950,11 +946,11 @@ func (s *Scraper) preparePage(ctx context.Context, page playwright.Page, bCtx pl
 	if _, err := page.Evaluate(`window.scrollTo(0, document.body.scrollHeight/2)`); err != nil {
 		obs.From(ctx).Warn("scroll (half) failed", "target_url", targetURL, "error", err)
 	}
-	time.Sleep(1 * time.Second)
+	activity.settle(ctx, time.Second, settleQuiet)
 	if _, err := page.Evaluate(`window.scrollTo(0, document.body.scrollHeight)`); err != nil {
 		obs.From(ctx).Warn("scroll (full) failed", "target_url", targetURL, "error", err)
 	}
-	time.Sleep(1 * time.Second)
+	activity.settle(ctx, time.Second, settleQuiet)
 
-	return nil
+	return activity, nil
 }
