@@ -26,7 +26,8 @@ type Scraper struct {
 	semaphore    ratelimit.Semaphore
 	flareSolverr *flaresolverr.Client
 
-	pageWorkLimit time.Duration
+	pageWorkLimit      time.Duration
+	chapterScriptLimit time.Duration
 }
 
 func NewScraper(pool *BrowserPool, cacheMaxSize int64, limiter ratelimit.RateLimiter, semaphore ratelimit.Semaphore, flareSolverr *flaresolverr.Client) *Scraper {
@@ -37,7 +38,8 @@ func NewScraper(pool *BrowserPool, cacheMaxSize int64, limiter ratelimit.RateLim
 		semaphore:    semaphore,
 		flareSolverr: flareSolverr,
 
-		pageWorkLimit: 5 * time.Minute,
+		pageWorkLimit:      5 * time.Minute,
+		chapterScriptLimit: time.Minute,
 	}
 }
 
@@ -45,8 +47,12 @@ func NewScraper(pool *BrowserPool, cacheMaxSize int64, limiter ratelimit.RateLim
 // Evaluate has no timeout, so a script that never yields, or that waits for
 // something that never comes, would otherwise block the job forever.
 func (s *Scraper) limitPageWork(ctx context.Context, bCtx playwright.BrowserContext, targetURL string) *time.Timer {
-	return time.AfterFunc(s.pageWorkLimit, func() {
-		obs.From(ctx).Error("page took too long, closing it", "target_url", targetURL, "limit", s.pageWorkLimit)
+	return closeAfter(ctx, bCtx, targetURL, s.pageWorkLimit)
+}
+
+func closeAfter(ctx context.Context, bCtx playwright.BrowserContext, targetURL string, limit time.Duration) *time.Timer {
+	return time.AfterFunc(limit, func() {
+		obs.From(ctx).Error("page took too long, closing it", "target_url", targetURL, "limit", limit)
 		bCtx.Close()
 	})
 }
@@ -129,6 +135,20 @@ func (s *Scraper) ScrapeChapter(ctx context.Context, req models.ScrapingChapterR
 		pageWork.Stop()
 		page.Close()
 		origCleanup()
+	}
+
+	if config.ChapterExtractScript != "" {
+		extractStart := time.Now()
+		imageUrls, err := s.runChapterScript(ctx, page, bCtx, config, req.TargetURL)
+		if timings != nil {
+			timings.ExtractMs = time.Since(extractStart).Milliseconds()
+		}
+		if err != nil {
+			cleanup()
+			return "", nil, nil, func() {}, err
+		}
+		pageWork.Stop()
+		return "", imageUrls, s.ScrapeBatchImages(ctx, page, config, imageUrls, nil), cleanup, nil
 	}
 
 	interceptedImages := &sync.Map{}
@@ -681,7 +701,12 @@ func (s *Scraper) ExecuteTestScript(ctx context.Context, req models.ScrapingTest
 	}
 	defer releaseSem()
 
-	bCtx, config, err := s.newContext(ctx, req.TargetURL, models.WebsiteConfig{UseFlareSolverr: req.UseFlareSolverr, CloudflareBypass: req.CloudflareBypass}, nil)
+	bCtx, config, err := s.newContext(ctx, req.TargetURL, models.WebsiteConfig{
+		UseFlareSolverr:      req.UseFlareSolverr,
+		CloudflareBypass:     req.CloudflareBypass,
+		Headers:              req.Headers,
+		ChapterExtractScript: req.Script,
+	}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -694,11 +719,60 @@ func (s *Scraper) ExecuteTestScript(ctx context.Context, req models.ScrapingTest
 	defer page.Close()
 	defer s.limitPageWork(ctx, bCtx, req.TargetURL).Stop()
 
+	if req.Context == models.TestContextPages {
+		return s.runChapterScript(ctx, page, bCtx, config, req.TargetURL)
+	}
+
 	if err := s.preparePage(ctx, page, bCtx, config, req.TargetURL, nil, nil); err != nil {
 		return nil, err
 	}
 
 	return page.Evaluate(req.Script)
+}
+
+// applySiteIdentity makes the page's requests carry the site's headers,
+// User-Agent and cookies.
+func applySiteIdentity(ctx context.Context, page playwright.Page, bCtx playwright.BrowserContext, config models.WebsiteConfig, targetURL string) {
+	if len(config.Headers) > 0 {
+		page.SetExtraHTTPHeaders(config.Headers)
+	}
+
+	if ua := userAgent(config.Headers); ua != "" {
+		if err := overrideUserAgent(bCtx, page, ua); err != nil {
+			obs.From(ctx).Warn("user agent override failed", "target_url", targetURL, "error", err)
+		}
+	}
+
+	// Inject Cookies with enhanced attributes
+	if len(config.Cookies) > 0 {
+		for _, c := range config.Cookies {
+			path := c.Path
+			if path == "" {
+				path = "/"
+			}
+			cookie := playwright.OptionalCookie{
+				Name:   c.Name,
+				Value:  c.Value,
+				Domain: playwright.String(c.Domain),
+				Path:   playwright.String(path),
+			}
+			if c.HttpOnly {
+				cookie.HttpOnly = playwright.Bool(true)
+			}
+			if c.Secure {
+				cookie.Secure = playwright.Bool(true)
+			}
+			if c.SameSite != "" {
+				ss := playwright.SameSiteAttribute(c.SameSite)
+				cookie.SameSite = &ss
+			}
+			// One call per cookie: Playwright rejects the whole list when one
+			// entry is invalid, and a bad site cookie would drop the clearance.
+			if err := bCtx.AddCookies([]playwright.OptionalCookie{cookie}); err != nil {
+				obs.From(ctx).Warn("cookie injection failed", "target_url", targetURL, "cookie", c.Name, "error", err)
+			}
+		}
+	}
 }
 
 func (s *Scraper) preparePage(ctx context.Context, page playwright.Page, bCtx playwright.BrowserContext, config models.WebsiteConfig, targetURL string, interceptedImages *sync.Map, timings *PhaseTimings) error {
@@ -766,46 +840,8 @@ func (s *Scraper) preparePage(ctx context.Context, page playwright.Page, bCtx pl
 		`),
 	})
 
-	if len(config.Headers) > 0 {
-		page.SetExtraHTTPHeaders(config.Headers)
-	}
+	applySiteIdentity(ctx, page, bCtx, config, targetURL)
 
-	if ua := userAgent(config.Headers); ua != "" {
-		if err := overrideUserAgent(bCtx, page, ua); err != nil {
-			obs.From(ctx).Warn("user agent override failed", "target_url", targetURL, "error", err)
-		}
-	}
-
-	// Inject Cookies with enhanced attributes
-	if len(config.Cookies) > 0 {
-		for _, c := range config.Cookies {
-			path := c.Path
-			if path == "" {
-				path = "/"
-			}
-			cookie := playwright.OptionalCookie{
-				Name:   c.Name,
-				Value:  c.Value,
-				Domain: playwright.String(c.Domain),
-				Path:   playwright.String(path),
-			}
-			if c.HttpOnly {
-				cookie.HttpOnly = playwright.Bool(true)
-			}
-			if c.Secure {
-				cookie.Secure = playwright.Bool(true)
-			}
-			if c.SameSite != "" {
-				ss := playwright.SameSiteAttribute(c.SameSite)
-				cookie.SameSite = &ss
-			}
-			// One call per cookie: Playwright rejects the whole list when one
-			// entry is invalid, and a bad site cookie would drop the clearance.
-			if err := bCtx.AddCookies([]playwright.OptionalCookie{cookie}); err != nil {
-				obs.From(ctx).Warn("cookie injection failed", "target_url", targetURL, "cookie", c.Name, "error", err)
-			}
-		}
-	}
 	timeout := 60000.0
 	if config.EnableAdaptiveTimeouts && config.TimeoutMultipliers.Medium > 0 {
 		timeout *= config.TimeoutMultipliers.Medium

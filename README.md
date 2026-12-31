@@ -128,6 +128,25 @@ go run ./cmd/cli -mode json -file request.json
 
 `-bypass` ativa a espera do desafio do Cloudflare; no modo `json`, valem as opções do `websiteConfig` do pedido. `-flaresolverr`, só no modo `test`, resolve o desafio com o FlareSolverr de `FLARESOLVERR_URL`.
 
+# 🔌 Capítulos por API
+
+Um site com `chapterExtractScript` na configuração tem as imagens dos capítulos obtidas pela API dele, sem carregar nem rolar a página:
+
+```js
+async ({ targetUrl }) => {
+  const id = new URL(targetUrl).pathname.split('/').pop();
+  const response = await fetch('https://api.example.com/chapters/' + id);
+  const { pages } = await response.json();
+  return pages.map((page) => 'https://cdn.example.com/' + page);
+}
+```
+
+- **Contrato:** a função recebe `{ targetUrl }`, a URL do capítulo, e devolve a lista de URLs absolutas (`http` ou `https`) das imagens, na ordem de leitura. Qualquer outro resultado, um erro ou mais de 60 s falham o capítulo com `SCRAPE_FAILED`; uma lista vazia, com `NO_IMAGES`.
+- **Ambiente:** o script roda no navegador, em uma página vazia no endereço do capítulo. Nenhuma requisição vai para esse endereço, e o CORS está desligado.
+- **O que vale do site:** `headers`, `cookies`, `proxyUrl` e `useFlareSolverr` valem para as chamadas do script e para o download das imagens. Para o `fetch` enviar cookies a outra origem, use `credentials: 'include'`. As opções de página (`selector`, `preScript`, `posScript`, `localStorage`, `sessionStorage`, `useScreenshotMode` e `useNetworkInterception`) são ignoradas, e o título do capítulo vai vazio.
+
+Para experimentar sem o resto do sistema, use o modo `json` da CLI com o script em `websiteConfig.chapterExtractScript`.
+
 # 🩺 Health, métricas e profiling
 
 O serviço sempre sobe um servidor HTTP de operação ao lado dos consumers do Kafka, em `OPS_ADDR` (`:6060` por padrão):
@@ -211,7 +230,7 @@ Os eventos de falha trazem o motivo em `error` e o detalhe em `message`:
 
 - **Site não cadastrado:** pedidos de capas e de imagens avulsas sem `websiteId` nem `websiteConfig` rodam com uma configuração vazia. Os demais pedidos vão para a DLQ.
 - **Imagens avulsas:** `scraping.images.completed` repete o `source` e o `format` do pedido. Sem `source`, vale `CHAPTER`.
-- **Script de teste:** o pedido em `scraping.test` segue o request-reply do cliente Kafka do NestJS. A resposta vai para o tópico e a partição dos headers `kafka_replyTopic` e `kafka_replyPartition`, com o mesmo `kafka_correlationId`: o valor é o resultado do script em JSON, ou o erro vem no header `kafka_nest-err`. Sem esses headers, o resultado só vai para o log.
+- **Script de teste:** o pedido em `scraping.test` segue o request-reply do cliente Kafka do NestJS. A resposta vai para o tópico e a partição dos headers `kafka_replyTopic` e `kafka_replyPartition`, com o mesmo `kafka_correlationId`: o valor é o resultado do script em JSON, ou o erro vem no header `kafka_nest-err`. Sem esses headers, o resultado só vai para o log. Com `context` igual a `PAGES`, o script é testado como um `chapterExtractScript`, com os `headers` do pedido; com outro valor, ele roda na página aberta.
 
 # 🤝 Contribuidores
 
