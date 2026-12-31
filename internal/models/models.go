@@ -206,15 +206,16 @@ type CoverInfo struct {
 }
 
 type ScrapingBookCompleted struct {
-	JobID       string        `json:"jobId"`
-	BookID      string        `json:"bookId,omitempty"`
-	TargetURL   string        `json:"targetUrl"`
-	Title       string        `json:"title"`
-	Description string        `json:"description"`
-	Authors     []string      `json:"authors"`
-	Tags        []string      `json:"tags"`
-	Chapters    ChapterList   `json:"chapters"`
-	Covers      []CoverInfo   `json:"covers"`
+	JobID            string        `json:"jobId"`
+	BookID           string        `json:"bookId,omitempty"`
+	TargetURL        string        `json:"targetUrl"`
+	Title            string        `json:"title"`
+	Description      string        `json:"description"`
+	Authors          []string      `json:"authors"`
+	Tags             []string      `json:"tags"`
+	SensitiveContent []string      `json:"sensitiveContent,omitempty"`
+	Chapters         ChapterList   `json:"chapters"`
+	Covers           []CoverInfo   `json:"covers"`
 }
 
 type ScrapingCoversRequest struct {
