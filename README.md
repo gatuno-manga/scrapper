@@ -243,7 +243,7 @@ Os eventos de falha trazem o motivo em `error` e o detalhe em `message`:
 | `scraping.covers.failed` | `SCRAPE_FAILED` | Nenhuma das capas pedidas foi gravada. Com parte delas, sai `scraping.covers.completed` com as que deram certo. |
 | `scraping.covers.failed` | `CONFIG_UNAVAILABLE` | A configuração do site não pôde ser lida. O pedido também vai para a DLQ. |
 
-- **Ordem dos capítulos:** os capítulos terminam fora de ordem, mas o offset só avança até o mais antigo ainda em andamento. Um capítulo já respondido que o Kafka entregue de novo, depois de um reinício ou de um rebalanceamento, é ignorado: o `jobId` fica 24 h no Redis, em `scraper:chapter:answered:<jobId>`.
+- **Ordem dos capítulos:** os capítulos terminam fora de ordem, mas o offset só avança até o mais antigo ainda em andamento. Um capítulo já respondido que o Kafka entregue de novo, depois de um reinício ou de um rebalanceamento, é ignorado: o `jobId` fica 7 dias no Redis, em `scraper:chapter:answered:<jobId>`.
 - **Mais de uma réplica:** cada partição de `scraping.chapter.requested` é lida por uma só réplica. Para dividir os capítulos entre `N` réplicas, crie ao menos `N` partições e publique com `chapterId` como chave. Com `websiteId`, um site grande ocuparia uma única réplica. O limite por domínio vale para a soma das réplicas.
 - **Site não cadastrado:** pedidos de capas e de imagens avulsas sem `websiteId` nem `websiteConfig` rodam com uma configuração vazia. Os demais pedidos vão para a DLQ.
 - **Imagens avulsas:** `scraping.images.completed` repete o `source` e o `format` do pedido. Sem `source`, vale `CHAPTER`.

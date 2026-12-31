@@ -243,7 +243,7 @@ Failure events carry the reason in `error` and the detail in `message`:
 | `scraping.covers.failed` | `SCRAPE_FAILED` | None of the requested covers was stored. With some of them, `scraping.covers.completed` is published with the ones that worked. |
 | `scraping.covers.failed` | `CONFIG_UNAVAILABLE` | The website configuration could not be read. The request also goes to the DLQ. |
 
-- **Chapter order:** chapters finish out of order, but the offset only advances up to the oldest one still running. A chapter already answered that Kafka delivers again, after a restart or a rebalance, is skipped: its `jobId` stays in Redis for 24 h, in `scraper:chapter:answered:<jobId>`.
+- **Chapter order:** chapters finish out of order, but the offset only advances up to the oldest one still running. A chapter already answered that Kafka delivers again, after a restart or a rebalance, is skipped: its `jobId` stays in Redis for 7 days, in `scraper:chapter:answered:<jobId>`.
 - **More than one replica:** each partition of `scraping.chapter.requested` is read by a single replica. To split the chapters among `N` replicas, create at least `N` partitions and publish with `chapterId` as the key. With `websiteId`, a large website would use a single replica. The limit per domain applies to all the replicas together.
 - **Unregistered website:** cover and standalone image requests with neither `websiteId` nor `websiteConfig` run with an empty configuration. The other requests go to the DLQ.
 - **Standalone images:** `scraping.images.completed` repeats the `source` and `format` of the request. Without `source`, it is `CHAPTER`.

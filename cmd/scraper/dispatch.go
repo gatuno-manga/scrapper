@@ -22,7 +22,7 @@ const chapterReadAhead = 2000
 
 // answeredTTL only has to outlast the time a chapter waits for its offset to be
 // committed, behind older ones.
-const answeredTTL = 24 * time.Hour
+const answeredTTL = 7 * 24 * time.Hour
 
 func answeredKey(jobID string) string { return "scraper:chapter:answered:" + jobID }
 
@@ -53,7 +53,6 @@ const domainRetryInterval = time.Second
 type chapterJob struct {
 	req        models.ScrapingChapterRequest
 	msg        kafka.Message
-	limit      int
 	receivedAt time.Time
 
 	// interrupted is set by process when the shutdown left the chapter without
@@ -169,10 +168,6 @@ func (d *chapterDispatcher) receive(ctx context.Context, msg kafka.Message) {
 		d.finish(ctx, msg)
 		return
 	}
-	// Without the config, the chapter fails as soon as it starts.
-	if wc, err := fetchWebsiteConfig(ctx, d.rdb, job.req.WebsiteID, job.req.WebsiteConfig); err == nil {
-		job.limit = wc.ConcurrencyLimit
-	}
 
 	domain := scraper.DomainOf(job.req.TargetURL)
 	if q := d.queue(domain); q != nil {
@@ -221,7 +216,10 @@ func (d *chapterDispatcher) startReady(ctx, jobsCtx context.Context) (retry <-ch
 
 func (d *chapterDispatcher) startNext(jobsCtx context.Context, q *domainQueue) bool {
 	job := q.jobs[0]
-	releaseSlot, ok, err := d.engine.TryReserveDomain(jobsCtx, job.req.TargetURL, job.limit)
+	// Not read when the chapter arrives, since it can wait for hours. Without the
+	// config, the chapter fails as soon as it starts.
+	wc, _ := fetchWebsiteConfig(jobsCtx, d.rdb, job.req.WebsiteID, job.req.WebsiteConfig)
+	releaseSlot, ok, err := d.engine.TryReserveDomain(jobsCtx, job.req.TargetURL, wc.ConcurrencyLimit)
 	if err != nil {
 		obs.From(jobsCtx).Warn("failed to reserve a slot of the domain, trying again", "domain", q.domain, "error", err)
 	}

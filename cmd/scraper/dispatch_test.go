@@ -496,3 +496,41 @@ func TestHandleChapterRequests_ReleasesAChapterWithAnUnreadableConfig(t *testing
 		t.Error("the API would wait for days before asking for the chapter again")
 	}
 }
+
+// Chapters can wait for hours, and an operator lowers the limit of a site
+// because it is blocking the scraper now.
+func TestHandleChapterRequests_NewLimitAppliesToWaitingChapters(t *testing.T) {
+	server := miniredis.RunT(t)
+	server.Set("website:config:site", `{"concurrencyLimit":4}`)
+	rdb := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { rdb.Close() })
+	step := make(chan struct{})
+	engine := newSiteScraper(func(context.Context, string) error { <-step; return nil })
+	var messages []kafka.Message
+	for i := range 12 {
+		messages = append(messages, kafka.Message{Value: fmt.Appendf(nil,
+			`{"chapterId":"c%d","targetUrl":"https://a.test/c","websiteId":"site","uploadTarget":{"bucket":"processing"}}`, i)})
+	}
+
+	consumer, producer, stop := startChapterHandler(t, engine, rdb, testConfig, messages...)
+	eventually(t, "4 chapters at once", func() bool {
+		fetched, _ := consumer.state()
+		return fetched == len(messages) && len(engine.startedChapters()) == 4
+	})
+	server.Set("website:config:site", `{"concurrencyLimit":1}`)
+	engine.mu.Lock()
+	engine.maxActive["a.test"] = 0
+	engine.mu.Unlock()
+	for range 4 {
+		step <- struct{}{}
+	}
+	eventually(t, "the next chapter", func() bool { return len(engine.startedChapters()) == 5 })
+	close(step)
+	eventually(t, "the answers", func() bool { return len(producer.keys(testConfig.TopicChapterCompleted)) == len(messages) })
+	stop()
+
+	// The first chapter after the change may start while the old ones end.
+	if n := engine.maxActive["a.test"]; n > 1 {
+		t.Errorf("%d chapters at once, want 1", n)
+	}
+}
