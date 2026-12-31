@@ -28,3 +28,18 @@ func TestScrapingBookCompleted_KeepsTheScanGroupsOfTheScript(t *testing.T) {
 		})
 	}
 }
+
+func TestScrapingBookCompleted_KeepsSensitiveContent(t *testing.T) {
+	var book ScrapingBookCompleted
+	if err := json.Unmarshal([]byte(`{"sensitiveContent":["pornografico","erotico"]}`), &book); err != nil {
+		t.Fatal(err)
+	}
+	got, err := json.Marshal(book.SensitiveContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `["pornografico","erotico"]`
+	if string(got) != want {
+		t.Errorf("sensitiveContent = %s, want %s", got, want)
+	}
+}
