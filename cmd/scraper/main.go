@@ -120,7 +120,7 @@ func main() {
 	runHandler(func() { handleNewBookRequests(ctx, newBookConsumer, producer, engine, rdb, cfg) })
 	runHandler(func() { handleCoversRequests(ctx, coversConsumer, producer, engine, s3, rdb, cfg) })
 	runHandler(func() { handleImagesRequests(ctx, imagesConsumer, producer, engine, s3, rdb, cfg) })
-	runHandler(func() { handleTestRequests(ctx, testConsumer, engine) })
+	runHandler(func() { handleTestRequests(ctx, testConsumer, producer, engine.ExecuteTestScript) })
 
 	<-ctx.Done()
 	slog.Info("shutting down, draining in-flight jobs", "grace_period", cfg.ShutdownGracePeriod)
@@ -861,10 +861,9 @@ func handleImagesRequests(ctx context.Context, consumer kafka.MessageConsumer, p
 	}
 }
 
-func handleTestRequests(ctx context.Context, consumer *kafka.Consumer, engine *scraper.Scraper) {
+func handleTestRequests(ctx context.Context, consumer kafka.MessageConsumer, producer kafka.Publisher, execute func(context.Context, models.ScrapingTestRequest) (interface{}, error)) {
 	for {
-		var req models.ScrapingTestRequest
-		msg, err := consumer.FetchMessage(ctx, &req)
+		msg, err := consumer.Fetch(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -873,10 +872,19 @@ func handleTestRequests(ctx context.Context, consumer *kafka.Consumer, engine *s
 			continue
 		}
 
+		var req models.ScrapingTestRequest
+		if err := json.Unmarshal(msg.Value, &req); err != nil {
+			obs.From(ctx).Error("error deserializing test message", "error", err, "payload", payloadFingerprint(msg.Value))
+			replyToTest(ctx, producer, msg, nil, err)
+			commitOrLog(ctx, consumer, msg)
+			continue
+		}
+
 		jobCtx := obs.With(ctx, slog.With("target_url", req.TargetURL))
 
-		res, err := engine.ExecuteTestScript(jobCtx, req)
+		res, err := execute(jobCtx, req)
 		obs.From(jobCtx).Info("test result", "result", res, "error", err)
+		replyToTest(jobCtx, producer, msg, res, err)
 
 		// Commit after execution regardless of result, test jobs are best-effort.
 		commitOrLog(jobCtx, consumer, msg)

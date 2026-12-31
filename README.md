@@ -211,6 +211,7 @@ Os eventos de falha trazem o motivo em `error` e o detalhe em `message`:
 
 - **Site não cadastrado:** pedidos de capas e de imagens avulsas sem `websiteId` nem `websiteConfig` rodam com uma configuração vazia. Os demais pedidos vão para a DLQ.
 - **Imagens avulsas:** `scraping.images.completed` repete o `source` e o `format` do pedido. Sem `source`, vale `CHAPTER`.
+- **Script de teste:** o pedido em `scraping.test` segue o request-reply do cliente Kafka do NestJS. A resposta vai para o tópico e a partição dos headers `kafka_replyTopic` e `kafka_replyPartition`, com o mesmo `kafka_correlationId`: o valor é o resultado do script em JSON, ou o erro vem no header `kafka_nest-err`. Sem esses headers, o resultado só vai para o log.
 
 # 🤝 Contribuidores
 

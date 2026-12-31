@@ -59,16 +59,15 @@ func (c *fakeConsumer) Commit(context.Context, kafka.Message) error {
 	return nil
 }
 
-func (c *fakeConsumer) FetchMessage(ctx context.Context, _ interface{}) (kafka.Message, error) {
-	return c.Fetch(ctx)
-}
-
 func (c *fakeConsumer) Close() error { return nil }
 
 type published struct {
-	topic   string
-	key     string
-	message interface{}
+	topic     string
+	key       string
+	message   interface{}
+	partition int
+	headers   map[string][]byte
+	value     []byte
 }
 
 type fakePublisher struct{ events []published }
@@ -79,6 +78,11 @@ func (p *fakePublisher) Publish(ctx context.Context, topic string, message inter
 
 func (p *fakePublisher) PublishKeyed(_ context.Context, topic, key string, message interface{}) error {
 	p.events = append(p.events, published{topic: topic, key: key, message: message})
+	return nil
+}
+
+func (p *fakePublisher) PublishToPartition(_ context.Context, topic string, partition int, headers map[string][]byte, value []byte) error {
+	p.events = append(p.events, published{topic: topic, partition: partition, headers: headers, value: value})
 	return nil
 }
 

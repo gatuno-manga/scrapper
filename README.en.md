@@ -211,6 +211,7 @@ Failure events carry the reason in `error` and the detail in `message`:
 
 - **Unregistered website:** cover and standalone image requests with neither `websiteId` nor `websiteConfig` run with an empty configuration. The other requests go to the DLQ.
 - **Standalone images:** `scraping.images.completed` repeats the `source` and `format` of the request. Without `source`, it is `CHAPTER`.
+- **Test script:** requests on `scraping.test` follow the request-reply protocol of the NestJS Kafka client. The reply goes to the topic and partition in the `kafka_replyTopic` and `kafka_replyPartition` headers, with the same `kafka_correlationId`: the value is the script result as JSON, or the error comes in the `kafka_nest-err` header. Without those headers, the result is only logged.
 
 # 🤝 Contributors
 
