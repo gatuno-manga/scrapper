@@ -652,6 +652,12 @@ func handleCoversRequests(ctx context.Context, consumer kafka.MessageConsumer, p
 		if err != nil {
 			obs.From(jobCtx).Error("failed to fetch website config", "error", err)
 			sendToDLQ(jobCtx, producer, cfg.TopicDLQ, cfg.TopicCoversRequested, msg.Value, err)
+			publishKeyedOrLog(jobCtx, producer, cfg.TopicCoversFailed, req.JobID, models.ScrapingCoversFailed{
+				JobID:   req.JobID,
+				BookID:  req.BookID,
+				Error:   "CONFIG_UNAVAILABLE",
+				Message: err.Error(),
+			})
 			commitOrLog(jobCtx, consumer, msg)
 			continue
 		}
@@ -665,8 +671,10 @@ func handleCoversRequests(ctx context.Context, consumer kafka.MessageConsumer, p
 			defer cleanup()
 
 			coverResults := make([]models.ScrapingCoverResult, 0, len(req.Covers))
+			var lastErr error
 			for r := range results {
 				if r.Error != nil {
+					lastErr = r.Error
 					metrics.ImagesTotal.WithLabelValues("download_failed").Inc()
 					obs.From(jobCtx).Debug("cover download failed", "image_index", r.Index, "error", r.Error)
 					continue
@@ -680,6 +688,7 @@ func handleCoversRequests(ctx context.Context, consumer kafka.MessageConsumer, p
 				// Path pattern: <prefix>/<shard>/<uuid>.jpg
 				imgID, err := newImageID()
 				if err != nil {
+					lastErr = err
 					obs.From(jobCtx).Warn("failed to generate cover id", "image_index", r.Index, "error", err)
 					r.Data = nil
 					continue
@@ -687,6 +696,7 @@ func handleCoversRequests(ctx context.Context, consumer kafka.MessageConsumer, p
 				rawName, targetName := generateS3Keys(req.UploadTarget.PathPrefix, imgID)
 
 				if _, err := s3.Upload(jobCtx, req.UploadTarget.Bucket, rawName, r.Data); err != nil {
+					lastErr = err
 					metrics.ImagesTotal.WithLabelValues("upload_failed").Inc()
 					obs.From(jobCtx).Error("cover upload failed", "image_index", r.Index, "error", err)
 					r.Data = nil
@@ -713,6 +723,19 @@ func handleCoversRequests(ctx context.Context, consumer kafka.MessageConsumer, p
 
 				// Early memory release for GC
 				r.Data = nil
+			}
+
+			if len(req.Covers) > 0 && len(coverResults) == 0 {
+				metrics.JobsTotal.WithLabelValues(cfg.TopicCoversRequested, "failed").Inc()
+				metrics.JobDurationSeconds.WithLabelValues(cfg.TopicCoversRequested).Observe(time.Since(jobStart).Seconds())
+				obs.From(jobCtx).Error("covers scrape failed", "total", len(req.Covers), "error", lastErr)
+				publishKeyedOrLog(jobCtx, producer, cfg.TopicCoversFailed, req.JobID, models.ScrapingCoversFailed{
+					JobID:   req.JobID,
+					BookID:  req.BookID,
+					Error:   "SCRAPE_FAILED",
+					Message: fmt.Sprintf("none of the %d covers was stored: %v", len(req.Covers), lastErr),
+				})
+				return
 			}
 
 			// Emit final completion event

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -27,6 +28,7 @@ var testConfig = config.Config{
 	TopicChapterFailed:         "chapter.failed",
 	TopicCoversRequested:       "covers.requested",
 	TopicCoversCompleted:       "covers.completed",
+	TopicCoversFailed:          "covers.failed",
 	TopicImagesRequested:       "images.requested",
 	TopicImagesCompleted:       "images.completed",
 	TopicImageProcessing:       "image.processing",
@@ -255,6 +257,67 @@ func TestHandleChapterRequests_OnlyCompletesWithEveryImage(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestHandleCoversRequests_FailsOnlyWhenNoCoverWasStored(t *testing.T) {
+	const twoCovers = `{"jobId":"job","bookId":"book","images":[{"url":"a"},{"url":"b"}],"uploadTarget":{"bucket":"processing"}}`
+
+	t.Run("none stored", func(t *testing.T) {
+		producer := runImageHandler(t, handleCoversRequests, &fakeScraper{outcomes: []error{errDownload, errDownload}}, twoCovers)
+
+		assertTopics(t, producer, "covers.failed")
+		event := producer.last()
+		got := event.message.(models.ScrapingCoversFailed)
+		if event.key != "job" || got.JobID != "job" || got.BookID != "book" || got.Error != "SCRAPE_FAILED" {
+			t.Errorf("event = %+v", event)
+		}
+		if !strings.Contains(got.Message, errDownload.Error()) {
+			t.Errorf("message = %q, want the reason", got.Message)
+		}
+	})
+
+	t.Run("some stored", func(t *testing.T) {
+		producer := runImageHandler(t, handleCoversRequests, &fakeScraper{outcomes: []error{errDownload, nil}}, twoCovers)
+
+		assertTopics(t, producer, "covers.completed")
+		got := producer.last().message.(models.ScrapingCoversCompleted)
+		if len(got.Results) != 1 || got.Results[0].OriginalURL != "b" {
+			t.Errorf("results = %+v, want only the stored cover", got.Results)
+		}
+	})
+
+	t.Run("none requested", func(t *testing.T) {
+		producer := runImageHandler(t, handleCoversRequests, &fakeScraper{}, `{"jobId":"job","bookId":"book","images":[]}`)
+
+		assertTopics(t, producer, "covers.completed")
+	})
+}
+
+func TestScrapingCoversFailed_JSON(t *testing.T) {
+	got, err := json.Marshal(models.ScrapingCoversFailed{JobID: "j", BookID: "b", Error: "e", Message: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"jobId":"j","bookId":"b","error":"e","message":"m"}`; string(got) != want {
+		t.Errorf("payload = %s, want %s", got, want)
+	}
+}
+
+// Without a failure event the API would leave the covers as processing forever.
+func TestHandleCoversRequests_ReportsUnavailableConfig(t *testing.T) {
+	engine := &fakeScraper{}
+
+	producer := runImageHandler(t, handleCoversRequests, engine, `{"jobId":"job","bookId":"book","websiteId":"site","images":[{"url":"a"}]}`)
+
+	assertTopics(t, producer, "dlq", "covers.failed")
+	event := producer.last()
+	got := event.message.(models.ScrapingCoversFailed)
+	if event.key != "job" || got.BookID != "book" || got.Error != "CONFIG_UNAVAILABLE" {
+		t.Errorf("event = %+v", event)
+	}
+	if engine.calls != 0 {
+		t.Error("scraped without the config of the site")
 	}
 }
 

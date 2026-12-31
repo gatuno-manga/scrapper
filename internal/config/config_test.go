@@ -136,3 +136,23 @@ func TestLoadConfig_InvalidValues(t *testing.T) {
 		})
 	}
 }
+
+// The API consumes scraping.covers.failed by this exact name.
+func TestLoadConfig_TopicCoversFailed(t *testing.T) {
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig returned error: %v", err)
+	}
+	if cfg.TopicCoversFailed != "scraping.covers.failed" {
+		t.Errorf("Expected default topic scraping.covers.failed, got %s", cfg.TopicCoversFailed)
+	}
+
+	t.Setenv("TOPIC_COVERS_FAILED", "custom.covers.failed")
+	cfg, err = LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig returned error: %v", err)
+	}
+	if cfg.TopicCoversFailed != "custom.covers.failed" {
+		t.Errorf("Expected TOPIC_COVERS_FAILED to be honoured, got %s", cfg.TopicCoversFailed)
+	}
+}

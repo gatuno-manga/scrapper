@@ -225,6 +225,15 @@ type ScrapingCoversCompleted struct {
 	Results []ScrapingCoverResult `json:"results"`
 }
 
+// ScrapingCoversFailed is published instead of ScrapingCoversCompleted when no
+// cover of the request was stored.
+type ScrapingCoversFailed struct {
+	JobID   string `json:"jobId"`
+	BookID  string `json:"bookId"`
+	Error   string `json:"error"`
+	Message string `json:"message"`
+}
+
 type ScrapingImagesRequest struct {
 	JobID        string       `json:"jobId"`
 	EntityID     string       `json:"entityId"`

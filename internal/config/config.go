@@ -58,6 +58,7 @@ type Config struct {
 	TopicBookCompleted    string
 	TopicUpdateBookCompleted string
 	TopicCoversCompleted  string
+	TopicCoversFailed     string
 	TopicImagesCompleted  string
 	TopicDLQ             string // dead-letter queue for unprocessable messages
 	TopicBookFailed      string // failure events for new-book and update-book jobs
@@ -156,6 +157,7 @@ func LoadConfig() (Config, error) {
 		TopicBookCompleted:    getEnv("TOPIC_BOOK_COMPLETED", "scraping.new-book.completed"),
 		TopicUpdateBookCompleted: getEnv("TOPIC_UPDATE_BOOK_COMPLETED", "scraping.update-book.completed"),
 		TopicCoversCompleted:  getEnv("TOPIC_COVERS_COMPLETED", "scraping.covers.completed"),
+		TopicCoversFailed:     getEnv("TOPIC_COVERS_FAILED", "scraping.covers.failed"),
 		TopicImagesCompleted:  getEnv("TOPIC_IMAGES_COMPLETED", "scraping.images.completed"),
 		TopicDLQ:             getEnv("TOPIC_DLQ", "scraping.dlq"),
 		TopicBookFailed:      getEnv("TOPIC_BOOK_FAILED", "scraping.book.failed"),

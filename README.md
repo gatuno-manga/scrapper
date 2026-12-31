@@ -194,6 +194,7 @@ go tool pprof -http=:8080 http://localhost:6060/debug/pprof/heap
 | `TOPIC_UPDATE_BOOK_COMPLETED` | Saída | `scraping.update-book.completed` |
 | `TOPIC_BOOK_FAILED` | Saída | `scraping.book.failed` |
 | `TOPIC_COVERS_COMPLETED` | Saída | `scraping.covers.completed` |
+| `TOPIC_COVERS_FAILED` | Saída | `scraping.covers.failed` |
 | `TOPIC_IMAGES_COMPLETED` | Saída | `scraping.images.completed` |
 | `TOPIC_IMAGE_PROCESSING` | Saída | `image.processing.requested` |
 | `TOPIC_DLQ` | Saída | `scraping.dlq` |
@@ -205,6 +206,8 @@ Os eventos de falha trazem o motivo em `error` e o detalhe em `message`:
 | `scraping.chapter.failed` | `SCRAPE_FAILED` | A página do capítulo não pôde ser lida. |
 | `scraping.chapter.failed` | `NO_IMAGES` | Nenhuma imagem foi encontrada. `scraping.chapter.pages_extracted` também não é publicado. |
 | `scraping.chapter.failed` | `IMAGES_INCOMPLETE` | Alguma imagem falhou. `scraping.chapter.completed` só é publicado com todas as imagens. |
+| `scraping.covers.failed` | `SCRAPE_FAILED` | Nenhuma das capas pedidas foi gravada. Com parte delas, sai `scraping.covers.completed` com as que deram certo. |
+| `scraping.covers.failed` | `CONFIG_UNAVAILABLE` | A configuração do site não pôde ser lida. O pedido também vai para a DLQ. |
 
 - **Site não cadastrado:** pedidos de capas e de imagens avulsas sem `websiteId` nem `websiteConfig` rodam com uma configuração vazia. Os demais pedidos vão para a DLQ.
 
