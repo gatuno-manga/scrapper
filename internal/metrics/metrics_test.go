@@ -52,3 +52,23 @@ func TestPhaseDuration_BucketsCoverSlowPhases(t *testing.T) {
 		}
 	}
 }
+
+// A chapter job takes close to a minute, which the default buckets report as
+// +Inf along with every slower one.
+func TestJobDuration_BucketsCoverChapterJobs(t *testing.T) {
+	JobDurationSeconds.DeleteLabelValues("buckets-test")
+	JobDurationSeconds.WithLabelValues("buckets-test").Observe(50)
+	JobDurationSeconds.WithLabelValues("buckets-test").Observe(170)
+
+	rec := httptest.NewRecorder()
+	promhttp.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	for _, want := range []string{
+		`scraper_job_duration_seconds_bucket{topic="buckets-test",le="45"} 0`,
+		`scraper_job_duration_seconds_bucket{topic="buckets-test",le="60"} 1`,
+		`scraper_job_duration_seconds_bucket{topic="buckets-test",le="180"} 2`,
+	} {
+		if !strings.Contains(rec.Body.String(), want+"\n") {
+			t.Errorf("missing %s", want)
+		}
+	}
+}

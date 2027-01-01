@@ -35,13 +35,19 @@ type MessageConsumer interface {
 // Message wraps a kafka-go message, exposing only the fields needed by handlers.
 // This avoids leaking the segmentio/kafka-go type into the application layer.
 type Message struct {
-	raw     kafka.Message
-	Topic   string
-	Value   []byte
-	Headers map[string][]byte
+	raw       kafka.Message
+	Topic     string
+	Partition int
+	Offset    int64
+	Value     []byte
+	Headers   map[string][]byte
 }
 
 // --- Producer ---
+
+// kafka-go holds a partial batch for 1s by default. Handlers publish one
+// message at a time and wait for it, so that delay would be paid per image.
+const writerBatchTimeout = 10 * time.Millisecond
 
 type Producer struct {
 	writer *kafka.Writer
@@ -55,6 +61,7 @@ func NewProducer(brokers []string, writeTimeout int, acks int, allowAutoTopicCre
 			// Hash routes by Message.Key when present and falls back to
 			// round-robin when Key is nil, so unkeyed callers are unaffected.
 			Balancer:               &kafka.Hash{},
+			BatchTimeout:           writerBatchTimeout,
 			WriteTimeout:           time.Duration(writeTimeout) * time.Second,
 			RequiredAcks:           kafka.RequiredAcks(acks),
 			AllowAutoTopicCreation: allowAutoTopicCreation,
@@ -173,11 +180,13 @@ func newMessage(msg kafka.Message) Message {
 	for _, header := range msg.Headers {
 		headers[header.Key] = header.Value
 	}
-	return Message{raw: msg, Topic: msg.Topic, Value: msg.Value, Headers: headers}
+	return Message{raw: msg, Topic: msg.Topic, Partition: msg.Partition, Offset: msg.Offset, Value: msg.Value, Headers: headers}
 }
 
 // Commit acknowledges that a message has been processed by committing its
 // offset back to Kafka. Call this only after successful processing.
+// Kafka keeps one offset per partition, so it also acknowledges every earlier
+// message of the same partition.
 func (c *Consumer) Commit(ctx context.Context, msg Message) error {
 	return c.reader.CommitMessages(ctx, msg.raw)
 }

@@ -3,6 +3,7 @@ package ratelimit
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/gatuno/scraper/internal/metrics"
@@ -11,21 +12,29 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// Semaphore bounds how many jobs use a domain at once. A limit below 1 means
+// the default of the semaphore.
 type Semaphore interface {
-	Acquire(ctx context.Context, domain string) (func(), error)
+	Acquire(ctx context.Context, domain string, limit int) (func(), error)
+	// TryAcquire is Acquire without the wait: false means the domain is full.
+	TryAcquire(ctx context.Context, domain string, limit int) (func(), bool, error)
 }
 
 type RedisSemaphore struct {
-	rdb            *redis.Client
-	maxConcurrency int
-	timeout        time.Duration
+	rdb          *redis.Client
+	defaultLimit int
+	timeout      time.Duration
+
+	mu      sync.Mutex
+	waiting map[string]int
 }
 
-func NewRedisSemaphore(rdb *redis.Client, maxConcurrency int) *RedisSemaphore {
+func NewRedisSemaphore(rdb *redis.Client, defaultLimit int) *RedisSemaphore {
 	return &RedisSemaphore{
-		rdb:            rdb,
-		maxConcurrency: maxConcurrency,
-		timeout:        10 * time.Minute, // How long the slot of a process that died stays taken
+		rdb:          rdb,
+		defaultLimit: defaultLimit,
+		timeout:      10 * time.Minute, // How long the slot of a process that died stays taken
+		waiting:      make(map[string]int),
 	}
 }
 
@@ -57,33 +66,23 @@ redis.call('ZREM', key, uuid)
 return 1
 `
 
-func (s *RedisSemaphore) Acquire(ctx context.Context, domain string) (func(), error) {
-	key := fmt.Sprintf("semaphore:browser:%s", domain)
-	id := uuid.New().String()
+func (s *RedisSemaphore) Acquire(ctx context.Context, domain string, limit int) (func(), error) {
 	start := time.Now()
+	s.addWaiting(domain, 1)
+	defer s.addWaiting(domain, -1)
 
 	for {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 
-		now := time.Now().Unix()
-		timeoutSecs := int64(s.timeout.Seconds())
-
-		res, err := s.rdb.Eval(ctx, acquireScript, []string{key}, s.maxConcurrency, now, timeoutSecs, id).Result()
+		release, ok, err := s.tryAcquire(ctx, domain, limit)
 		if err != nil {
-			return nil, fmt.Errorf("redis eval error (semaphore): %w", err)
+			return nil, err
 		}
-
-		if allowed, ok := res.(int64); ok && allowed == 1 {
+		if ok {
 			metrics.SemaphoreWaitSeconds.WithLabelValues(metrics.BoundedDomain(domain)).Observe(time.Since(start).Seconds())
-			// Acquired successfully
-			stopRenewing := s.keepRenewing(ctx, key, id)
-			return func() {
-				stopRenewing()
-				// Use Background context to guarantee release even if parent context timed out
-				s.rdb.Eval(context.Background(), releaseScript, []string{key}, id)
-			}, nil
+			return release, nil
 		}
 
 		// Not acquired, wait a bit and retry
@@ -94,6 +93,53 @@ func (s *RedisSemaphore) Acquire(ctx context.Context, domain string) (func(), er
 			// retry
 		}
 	}
+}
+
+// TryAcquire leaves the slot to a job of this process that waits in Acquire. A
+// caller that tries again as soon as a slot is free would otherwise always win
+// it between two retries of that job.
+func (s *RedisSemaphore) TryAcquire(ctx context.Context, domain string, limit int) (func(), bool, error) {
+	s.mu.Lock()
+	contended := s.waiting[domain] > 0
+	s.mu.Unlock()
+	if contended {
+		return nil, false, nil
+	}
+	return s.tryAcquire(ctx, domain, limit)
+}
+
+func (s *RedisSemaphore) addWaiting(domain string, delta int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.waiting[domain] += delta
+	if s.waiting[domain] == 0 {
+		delete(s.waiting, domain)
+	}
+}
+
+func (s *RedisSemaphore) tryAcquire(ctx context.Context, domain string, limit int) (func(), bool, error) {
+	if limit < 1 {
+		limit = s.defaultLimit
+	}
+	key := fmt.Sprintf("semaphore:browser:%s", domain)
+	id := uuid.New().String()
+	now := time.Now().Unix()
+	timeoutSecs := int64(s.timeout.Seconds())
+
+	res, err := s.rdb.Eval(ctx, acquireScript, []string{key}, limit, now, timeoutSecs, id).Result()
+	if err != nil {
+		return nil, false, fmt.Errorf("redis eval error (semaphore): %w", err)
+	}
+	if allowed, ok := res.(int64); !ok || allowed != 1 {
+		return nil, false, nil
+	}
+
+	stopRenewing := s.keepRenewing(ctx, key, id)
+	return func() {
+		stopRenewing()
+		// Use Background context to guarantee release even if parent context timed out
+		s.rdb.Eval(context.Background(), releaseScript, []string{key}, id)
+	}, true, nil
 }
 
 // keepRenewing extends the lease of a held slot until the returned function is

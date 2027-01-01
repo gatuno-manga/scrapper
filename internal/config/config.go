@@ -22,6 +22,8 @@ type Config struct {
 	FlareSolverrURL string
 	BrowserPoolSize int
 	CacheMaxSizeMB  int64
+	UploadConcurrency int // simultaneous S3 uploads of each job
+	ChapterWorkers  int
 	RedisHost       string
 	RedisPort       string
 	RedisPassword   string
@@ -81,7 +83,17 @@ func LoadConfig() (Config, error) {
 		return Config{}, err
 	}
 
+	chapterWorkers, err := getEnvInt("CHAPTER_WORKERS", 4)
+	if err != nil {
+		return Config{}, err
+	}
+
 	cacheSize, err := getEnvInt64("CACHE_MAX_SIZE_MB", 100)
+	if err != nil {
+		return Config{}, err
+	}
+
+	uploadConcurrency, err := getEnvInt("UPLOAD_CONCURRENCY", 4)
 	if err != nil {
 		return Config{}, err
 	}
@@ -122,6 +134,8 @@ func LoadConfig() (Config, error) {
 		FlareSolverrURL: getEnv("FLARESOLVERR_URL", "http://localhost:8191"),
 		BrowserPoolSize: poolSize,
 		CacheMaxSizeMB:  cacheSize,
+		UploadConcurrency: uploadConcurrency,
+		ChapterWorkers:  chapterWorkers,
 		RedisHost:       getEnv("REDIS_HOST", "localhost"),
 		RedisPort:       getEnv("REDIS_PORT", "6379"),
 		RedisPassword:   getEnv("REDIS_PASSWORD", ""),
@@ -178,8 +192,14 @@ func (c Config) validate() error {
 	if c.BrowserPoolSize < 1 {
 		return fmt.Errorf("BROWSER_POOL_SIZE must be >= 1, got %d", c.BrowserPoolSize)
 	}
+	if c.ChapterWorkers < 1 {
+		return fmt.Errorf("CHAPTER_WORKERS must be >= 1, got %d", c.ChapterWorkers)
+	}
 	if c.CacheMaxSizeMB < 1 {
 		return fmt.Errorf("CACHE_MAX_SIZE_MB must be >= 1, got %d", c.CacheMaxSizeMB)
+	}
+	if c.UploadConcurrency < 1 {
+		return fmt.Errorf("UPLOAD_CONCURRENCY must be >= 1, got %d", c.UploadConcurrency)
 	}
 	if c.KafkaWriteTimeout < 1 {
 		return fmt.Errorf("KAFKA_WRITE_TIMEOUT must be >= 1, got %d", c.KafkaWriteTimeout)

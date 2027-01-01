@@ -60,6 +60,14 @@ func TestLoadConfigDefaults(t *testing.T) {
 		t.Errorf("Expected default pool size 2, got %d", cfg.BrowserPoolSize)
 	}
 
+	if cfg.UploadConcurrency != 4 {
+		t.Errorf("Expected default upload concurrency 4, got %d", cfg.UploadConcurrency)
+	}
+
+	if cfg.ChapterWorkers != 4 {
+		t.Errorf("Expected 4 chapter workers by default, got %d", cfg.ChapterWorkers)
+	}
+
 	if cfg.S3Endpoint != "localhost:9000" {
 		t.Errorf("Expected default S3 endpoint localhost:9000, got %s", cfg.S3Endpoint)
 	}
@@ -109,8 +117,12 @@ func TestLoadConfig_InvalidValues(t *testing.T) {
 		{"non-numeric pool size", map[string]string{"BROWSER_POOL_SIZE": "abc"}},
 		{"zero pool size", map[string]string{"BROWSER_POOL_SIZE": "0"}},
 		{"negative pool size", map[string]string{"BROWSER_POOL_SIZE": "-1"}},
+		{"non-numeric chapter workers", map[string]string{"CHAPTER_WORKERS": "abc"}},
+		{"zero chapter workers", map[string]string{"CHAPTER_WORKERS": "0"}},
 		{"non-numeric cache size", map[string]string{"CACHE_MAX_SIZE_MB": "abc"}},
 		{"zero cache size", map[string]string{"CACHE_MAX_SIZE_MB": "0"}},
+		{"non-numeric upload concurrency", map[string]string{"UPLOAD_CONCURRENCY": "abc"}},
+		{"zero upload concurrency", map[string]string{"UPLOAD_CONCURRENCY": "0"}},
 		{"non-numeric write timeout", map[string]string{"KAFKA_WRITE_TIMEOUT": "abc"}},
 		{"zero write timeout", map[string]string{"KAFKA_WRITE_TIMEOUT": "0"}},
 		{"non-numeric read timeout", map[string]string{"KAFKA_READ_TIMEOUT": "abc"}},
